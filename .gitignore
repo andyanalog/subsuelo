@@ -1,0 +1,32 @@
+node_modules/
+dist/
+target/
+src-tauri/gen/
+.DS_Store
+*.log
+
+# Built apps and disk images (they go to GitHub Releases, not the repo)
+*.dmg
+*.app/
+
+# Your projects (sessions and samples) stay out of the repo
+*.subsuelo/
+sessions/
+
+# Planning notes: kept privately, not part of the public repo
+docs/
+
+# Secrets and signing material: never commit these
+.env
+.env.*
+*.p12
+*.p8
+*.cer
+*.pem
+*.key
+*.mobileprovision
+
+# Editors
+.vscode/
+.idea/
+*.swp

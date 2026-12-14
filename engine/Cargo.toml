@@ -1,0 +1,13 @@
+[package]
+name = "subsuelo-engine"
+description = "Real-time audio engine for Subsuelo: pads, voices, effects."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rtrb = "0.4"
+
+[dev-dependencies]
+assert_no_alloc = "1.1"

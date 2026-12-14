@@ -1,0 +1,30 @@
+[package]
+name = "subsuelo-app"
+description = "Subsuelo desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpal = "0.18"
+midir = "0.11"
+# Ableton Link. C++ inside: building it needs CMake (`brew install cmake`). GPL-2.0-or-later.
+rusty_link = { version = "0.4", optional = true }
+rtrb = "0.4"
+subsuelo-engine = { path = "../engine" }
+tauri-plugin-dialog = "2"
+# Decoding audio files dropped on pads (WAV, AIFF, CAF, FLAC, MP3, AAC/M4A, ALAC, Ogg Vorbis).
+symphonia = { version = "0.5", default-features = false, features = ["all"] }
+# Writing project samples.
+hound = "3"
+
+[features]
+# `npm run app:link` builds with Ableton Link.
+link = ["dep:rusty_link"]

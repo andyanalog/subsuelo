@@ -1,0 +1,18 @@
+[workspace]
+members = ["engine", "src-tauri"]
+resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/andyanalog/subsuelo"
+
+# DSP must be fast even in `tauri dev` (debug) builds, or the audio will drop out.
+[profile.dev.package.subsuelo-engine]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
