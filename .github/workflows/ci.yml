@@ -1,0 +1,38 @@
+name: CI
+
+# Every push and pull request: the same checks run before each delivery.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      # Ableton Link builds C++ with CMake.
+      - run: command -v cmake || brew install cmake
+      - run: npm ci
+      # The app embeds the built UI, so build it before compiling the app.
+      - run: npm run build
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p subsuelo-app --all-targets --features link -- -D warnings
+      # Engine tests include the "audio callback never allocates" test.
+      - run: cargo test -p subsuelo-engine
+      - run: cargo test -p subsuelo-app --features link
+      # Stress test with budgets: fails if the engine uses too much of each audio block.
+      - run: cargo run --release -p subsuelo-engine --example bench -- --check
