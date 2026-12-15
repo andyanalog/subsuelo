@@ -1,6 +1,9 @@
 name: CI
 
 # Every push and pull request: the same checks run before each delivery.
+# Runs on Linux: the engine is plain Rust and the app compiles there too, and Linux
+# machines start right away (the macOS ones can queue for a long time). The release
+# build (release.yml) still runs on macOS, since it makes the .dmg.
 on:
   push:
     branches: [main]
@@ -12,9 +15,13 @@ concurrency:
 
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: System libraries (audio, MIDI, the app's web view)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -23,8 +30,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      # Ableton Link builds C++ with CMake.
-      - run: command -v cmake || brew install cmake
       - run: npm ci
       # The app embeds the built UI, so build it before compiling the app.
       - run: npm run build

@@ -183,25 +183,31 @@ mod tests {
             return;
         }
         let mut follow = link.follower().unwrap();
-        // Feed a steady fake sample clock so the host time filter has points.
-        let sr = 48_000u64;
+        // A fake sample clock that keeps pace with real time, like an audio device does.
+        // (Counting a fixed 480 frames per sleep breaks on busy machines, where a 10 ms
+        // sleep can take 30 ms: the clock falls behind and the tempo looks too fast.)
+        let sr = 48_000.0f64;
+        let start = std::time::Instant::now();
         let mut frame = 0u64;
         let mut tick = || {
-            frame += 480;
             std::thread::sleep(std::time::Duration::from_millis(10));
-            follow(frame, 0)
+            frame = (start.elapsed().as_secs_f64() * sr) as u64;
+            (follow(frame, 0), frame)
         };
-        assert!(!tick().unwrap().playing);
+        assert!(!tick().0.unwrap().playing);
         link.set_tempo(90.0);
         link.play();
-        let first = tick().unwrap();
+        let (first, first_frame) = tick();
+        let first = first.unwrap();
         assert!(first.playing);
         assert!((first.bpm - 90.0).abs() < 1e-6);
         for _ in 0..30 {
             tick();
         }
-        let later = tick().unwrap();
-        let expected = (later.beat - first.beat) / (31.0 * 480.0 / sr as f64) * 60.0;
+        let (later, later_frame) = tick();
+        let later = later.unwrap();
+        let secs = (later_frame - first_frame) as f64 / sr;
+        let expected = (later.beat - first.beat) / secs * 60.0;
         assert!(
             first.beat > -0.1 && first.beat < 0.2,
             "starts near beat 0: {}",
@@ -212,9 +218,9 @@ mod tests {
             "beats advance at ~90 BPM: {expected}"
         );
         link.stop();
-        assert!(!tick().unwrap().playing);
+        assert!(!tick().0.unwrap().playing);
         link.set_enabled(false);
-        assert!(tick().is_none());
+        assert!(tick().0.is_none());
     }
 
     /// Two Link peers on this machine agree on tempo and bar phase. Needs a network that
