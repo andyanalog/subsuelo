@@ -1,13 +1,13 @@
-// Detached windows: the Code and Pads panes can each open in their own window
-// (code on a projector, pads on the laptop). Every window runs this same app; ?pane=… says which part.
+// Detached windows: the Code, Pads and Synth panes can each open in their own window
+// (code on a projector, pads on the laptop, the synth on a second screen). Every window runs this same app; ?pane=… says which part.
 import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { inTauri } from './engine.js';
 
-/** 'code' | 'pads' in a detached window, null in the main window. */
+/** 'code' | 'pads' | 'synth' in a detached window, null in the main window. */
 export const pane = new URLSearchParams(location.search).get('pane');
 
-const SIZES = { code: [900, 760], pads: [1180, 900] };
-const TITLES = { code: 'Subsuelo · Code', pads: 'Subsuelo · Pads' };
+const SIZES = { code: [900, 760], pads: [1180, 900], synth: [1100, 720] };
+const TITLES = { code: 'Subsuelo · Code', pads: 'Subsuelo · Pads', synth: 'Subsuelo · Synth' };
 
 /** Open (or focus) a detached window. `onclosed` runs when it closes or fails to open. */
 export async function detach(which, onclosed) {

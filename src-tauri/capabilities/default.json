@@ -1,7 +1,12 @@
 {
   "identifier": "default",
-  "description": "Main window and the detached Code / Pads windows: core events (engine status), opening and closing the detached windows, file dialogs (samples, projects), and the app's own commands.",
-  "windows": ["main", "code", "pads"],
+  "description": "Main window and the detached Code / Pads / Synth windows: core events (engine status), opening and closing the detached windows, file dialogs (samples, projects), and the app's own commands.",
+  "windows": [
+    "main",
+    "code",
+    "pads",
+    "synth"
+  ],
   "permissions": [
     "core:default",
     "core:webview:allow-create-webview-window",

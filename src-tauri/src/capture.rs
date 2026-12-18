@@ -52,6 +52,24 @@ pub struct Plan {
     pub looped: bool,
     /// Cut silence from both ends.
     pub trim: bool,
+    /// A free-length take while playing (`to` is `None`): stopping rounds it up to whole bars
+    /// of this many frames. 0 otherwise.
+    pub bar: u64,
+}
+
+/// The bar choice that means "until you press it again" (also while playing).
+pub const FREE: u32 = 0;
+
+impl Plan {
+    /// Where a take that runs until stopped ends, when stopped at engine frame `now`.
+    pub fn stop_at(&self, now: u64) -> u64 {
+        if self.bar > 0 {
+            let bars = now.saturating_sub(self.from).div_ceil(self.bar).max(1);
+            self.from + bars * self.bar
+        } else {
+            now.max(self.from + 1)
+        }
+    }
 }
 
 /// How far back SKIP BACK reaches when the transport is stopped.
@@ -75,6 +93,7 @@ pub fn plan(
     sr: f32,
     latency: u64,
 ) -> Result<Plan, String> {
+    let free = bars == FREE;
     let bars = bars.clamp(1, MAX_BARS) as f64;
     let span = bars * grid.bar_frames;
     let since_start = now as f64 - grid.song_start;
@@ -82,7 +101,8 @@ pub fn plan(
         // Timed by the loop itself (see `Dub`): nothing to plan from the bars.
         Kind::Overdub => Err("overdubs are planned from the loop".into()),
         Kind::Skip => {
-            if grid.playing && since_start >= span {
+            // Free length has no bars to take: the last 10 seconds, as when stopped.
+            if grid.playing && !free && since_start >= span {
                 let last_bar =
                     grid.song_start + (since_start / grid.bar_frames).floor() * grid.bar_frames;
                 let from = (last_bar - span).round();
@@ -98,6 +118,7 @@ pub fn plan(
                     to: Some(last_bar.round() as u64),
                     looped: true,
                     trim: false,
+                    bar: 0,
                 })
             } else {
                 let back = (SKIP_SECONDS * sr) as u64;
@@ -110,6 +131,7 @@ pub fn plan(
                     to: Some(now),
                     looped: false,
                     trim: true,
+                    bar: 0,
                 })
             }
         }
@@ -122,6 +144,16 @@ pub fn plan(
                     k += 1.0;
                 }
                 let downbeat = grid.song_start + k * grid.bar_frames;
+                if free {
+                    // From the next downbeat until pressed again, then up to the bar line.
+                    return Ok(Plan {
+                        from: downbeat.round() as u64 + lat,
+                        to: None,
+                        looped: true,
+                        trim: false,
+                        bar: grid.bar_frames.round() as u64,
+                    });
+                }
                 if span > MAX_SECONDS as f64 * sr as f64 {
                     return Err(format!(
                         "{} bars at this tempo is longer than a recording can be ({} s)",
@@ -134,6 +166,7 @@ pub fn plan(
                     to: Some(from + span.round() as u64),
                     looped: true,
                     trim: false,
+                    bar: 0,
                 })
             } else {
                 Ok(Plan {
@@ -141,6 +174,7 @@ pub fn plan(
                     to: None,
                     looped: false,
                     trim: true,
+                    bar: 0,
                 })
             }
         }
@@ -240,7 +274,8 @@ mod tests {
                 from: 1000 + 2 * 96_000,
                 to: Some(1000 + 4 * 96_000),
                 looped: true,
-                trim: false
+                trim: false,
+                bar: 0,
             }
         );
     }
@@ -267,9 +302,36 @@ mod tests {
                 from: 5300,
                 to: None,
                 looped: false,
-                trim: true
+                trim: true,
+                bar: 0,
             }
         );
+    }
+
+    #[test]
+    fn free_length_while_playing_starts_on_the_downbeat_and_ends_on_a_bar() {
+        let p = plan(Kind::Rec, playing(0.0), 50_000, 0, FREE, SR, 600).unwrap();
+        assert_eq!(
+            p,
+            Plan {
+                from: 96_600,
+                to: None,
+                looped: true,
+                trim: false,
+                bar: 96_000,
+            }
+        );
+        // Pressed again 2.2 bars in: rounds up to 3 bars.
+        assert_eq!(p.stop_at(96_600 + (2.2 * BAR) as u64), 96_600 + 3 * 96_000);
+        // Pressed before the downbeat came: one bar.
+        assert_eq!(p.stop_at(10_000), 96_600 + 96_000);
+        // Stopped transport: free is the usual "until pressed again".
+        let p = plan(Kind::Rec, STOPPED, 5000, 0, FREE, SR, 0).unwrap();
+        assert_eq!((p.to, p.looped, p.bar), (None, false, 0));
+        assert_eq!(p.stop_at(9000), 9000);
+        // SKIP BACK with free length: the last 10 seconds.
+        let p = plan(Kind::Skip, playing(0.0), 20 * 48_000, 0, FREE, SR, 0).unwrap();
+        assert_eq!((p.from, p.to), (10 * 48_000, Some(20 * 48_000)));
     }
 
     #[test]
@@ -283,7 +345,8 @@ mod tests {
                 from: 96_000,
                 to: Some(288_000),
                 looped: true,
-                trim: false
+                trim: false,
+                bar: 0,
             }
         );
     }

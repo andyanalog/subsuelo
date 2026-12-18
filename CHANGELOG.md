@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 (December 2026)
+**New**
+- The synth has its own view (**Synth**, next to Pads / Both / Code) and can open in its own window (**Synth window**), like the pads and the code. While the synth is in front, the laptop keys play it, like most music apps: `A` to `'` are the white keys, `W E T Y U O P` the black ones, `Z` / `X` an octave down / up. The pads don't sound from the keys then, and in the Pads view the synth doesn't. Notes are let go when you switch views or windows.
+
+**Changed**
+- **Free** length for REC and RESAMPLE, next to the bar counts: records until you press the pad again (up to 2 minutes). While the transport plays it starts on the next downbeat and ends on the bar line after you press, so it still loops cleanly. The bar counts work as before (that many bars, then it stops), and the message when you start now says which one it is.
+- REC now also makes up for the voice effects' delay when the strip is tuned (before, only the round trip).
+
 ## 0.4.0 (December 2026)
 **New**
 - Voice effects on every input strip (**Effects**, next to **Voice**):

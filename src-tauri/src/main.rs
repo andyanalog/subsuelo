@@ -528,13 +528,8 @@ fn start_capture(
     };
     let ring = ring_for(state, kind);
     let now = state.master_ring.written();
-    let t = state.status.timing();
-    let latency_ns = t.latency_nanos
-        + state
-            .input_stats
-            .latency_nanos
-            .load(std::sync::atomic::Ordering::Relaxed);
-    let latency = (latency_ns as f64 * state.sample_rate as f64 / 1e9) as u64;
+    // Round trip, plus the voice effects' delay when the REC strip is tuned.
+    let latency = input_latency_frames(state);
     let plan = capture::plan(
         kind,
         grid,
@@ -632,6 +627,7 @@ fn start_overdub(state: &AppState, pad: u8) -> Result<CaptureState, String> {
         to: Some(UNTIMED),
         looped: true,
         trim: false,
+        bar: 0,
     };
     *state.capture.lock().map_err(|_| "lock poisoned")? = Some(ActiveCapture {
         kind: capture::Kind::Overdub,
@@ -707,7 +703,7 @@ fn capture_stop_inner(state: &AppState) {
     if let Some(a) = cur.as_mut() {
         if a.plan.to.is_none() {
             let now = ring_for(state, a.kind).written();
-            a.plan.to = Some(now.max(a.plan.from + 1));
+            a.plan.to = Some(a.plan.stop_at(now));
         }
     }
 }

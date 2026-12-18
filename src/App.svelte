@@ -15,7 +15,7 @@
   import * as files from './lib/files.js';
   import * as windows from './lib/windows.js';
 
-  // In a detached window this app shows one pane only ('code' or 'pads').
+  // In a detached window this app shows one pane only ('code', 'pads' or 'synth').
   const pane = windows.pane;
   const isMain = !pane;
   import * as engine from './lib/engine.js';
@@ -25,7 +25,7 @@
   const BANKS = ['A', 'B', 'C', 'D'];
   const MODES = [['oneshot', 'One shot'], ['gate', 'Gate'], ['loop', 'Loop']];
   const SLOTS = Array.from({ length: 16 }, (_, i) => i);
-    const VIEWS = [['studio', 'Pads'], ['split', 'Both'], ['code', 'Code']];
+    const VIEWS = [['studio', 'Pads'], ['split', 'Both'], ['code', 'Code'], ['synth', 'Synth']];
   const SKINS = [['studio', 'Studio', '#1d1f23', '#ff6a4d'], ['mono', 'Black and white', '#000', '#fff'], ['blue', 'Blue and white', '#0b3a8c', '#fff'], ['term', 'Black and green', '#000', '#3ee07f'], ['paper', 'White and black', '#f2f1ec', '#121212'], ['yellow', 'Yellow and black', '#f7c41d', '#111']];
   const DEFAULT_CODE = `// patterns: each $: line loops one bar. Cmd+Enter plays them.
 // $: "A1*4"
@@ -86,7 +86,8 @@
     let stems = $state(null);
     let showExport = $state(false);
     let showInputs = $state(false);
-  let showSynth = $state(false);
+  let synthPanel = $state();
+  let synthEdited = 0; // when this window last changed the synth (don't reload over a knob drag)
   let synth = $state(null);
     const OFF_STRIP = { on: false, left: 0, right: 1, gain: 1, monitor: false, drive: 0, delay: 0, reverb: 0, out: 1, gate: 0, filter: 0.5, low: 0, mid: 0, high: 0, comp: 0, deess: 0, tune: 0, key: 0, scale: 0, harmony: 0, chord: 2, harmony_level: 0.7, vocoder: 0, carrier: 0 };
     let strips = $state(json('strips', [{ ...OFF_STRIP, on: true }, { ...OFF_STRIP }, { ...OFF_STRIP }, { ...OFF_STRIP }]).map((s) => ({ ...OFF_STRIP, ...s })));
@@ -142,12 +143,37 @@
     const categories = $derived(pads.map((p) => p.category));
 
   // Panes moved to their own windows (main window only).
-  let detached = $state({ code: false, pads: false });
+  let detached = $state({ code: false, pads: false, synth: false });
   const anyDetached = $derived(detached.code || detached.pads);
+  // The layout the main window falls back to while the pads or the code are in their own window.
+  const fallback = $derived(detached.pads ? 'code' : 'studio');
+  // Is the synth the thing in front here? Then the laptop keys play it, not the pads.
+  const synthHere = $derived(pane ? pane === 'synth' : view === 'synth' && !detached.synth);
   const showKit = $derived(pane ? pane === 'pads' : !detached.pads && (anyDetached || view !== 'code'));
   const showCode = $derived(pane ? pane === 'code' : !detached.code);
   const showTransport = $derived(pane !== 'code');
-  const layout = $derived(pane ? (pane === 'code' ? 'code' : 'studio') : anyDetached ? (detached.pads ? 'code' : 'studio') : view);
+  const layout = $derived(
+    pane ? ({ code: 'code', synth: 'synth' }[pane] ?? 'studio')
+      : synthHere ? 'synth'
+      : anyDetached ? fallback
+      : view === 'synth' ? 'studio' : view,
+  );
+  const viewDisabled = (v) => (v === 'synth' ? detached.synth : anyDetached && v !== fallback);
+
+  // Leaving the synth: let go of any notes the laptop keys still hold. Coming to it: fresh settings.
+  $effect(() => {
+    if (synthHere) refreshSynth();
+    else synthPanel?.releaseAll();
+  });
+  async function refreshSynth() {
+    if (performance.now() - synthEdited < 600) return;
+    const s = await engine.session();
+    if (s?.synth && performance.now() - synthEdited >= 600) synth = s.synth;
+  }
+  function openSynth() {
+    if (detached.synth) detachPane('synth'); // already in its own window: bring it forward
+    else view = 'synth';
+  }
 
   async function detachPane(which) {
     if (which === 'code') engine.sendCodeText(code);
@@ -262,6 +288,8 @@
       }),
             engine.onHits((keys) => editor?.flash(keys)),
             engine.onSessionChanged(scheduleSync),
+      // The synth can be changed from another window (or MIDI): keep this one's knobs current.
+      engine.onSessionChanged(() => synthHere && refreshSynth()),
             engine.onSessionReload(loadSession),
       engine.onUi((u) => {
         if (u?.skin && u.skin !== skin) skin = u.skin;
@@ -431,7 +459,7 @@
       return;
     }
     arm = arm === kind ? null : kind;
-    if (arm === 'skip') say(`Skip back: pick a pad for ${status.playing ? `the last ${capBars} bar${capBars > 1 ? 's' : ''}` : 'the last 10 seconds'}`, 0);
+    if (arm === 'skip') say(`Skip back: pick a pad for ${status.playing && capBars > 0 ? `the last ${capBars} bar${capBars > 1 ? 's' : ''}` : 'the last 10 seconds'}`, 0);
         else if (arm === 'overdub') say('Overdub: pick a playing loop pad', 0);
     else if (arm) say(`${arm === 'rec' ? 'REC' : 'RESAMPLE'} armed: pick a pad`, 0);
     else notice = '';
@@ -448,13 +476,14 @@
       }
       const r = await engine.captureStart(kind, pad, capBars);
       if (!r) return;
-            const open = kind !== 'skip' && kind !== 'overdub' && !status.playing;
+            const open = kind !== 'skip' && kind !== 'overdub' && (!status.playing || capBars === 0);
       cap = { pad, kind, phase: r.phase, open };
             const what = kind === 'rec' ? 'REC' : kind === 'resample' ? 'RESAMPLE' : kind === 'overdub' ? 'OVERDUB' : 'SKIP BACK';
       if (kind === 'overdub') say(`OVERDUB: recording one pass into ${pads[pad].id} from its next loop start`, 0);
       else if (kind === 'skip') say(`${what} → ${pads[pad].id}…`, 0);
+      else if (open && status.playing) say(`${what}: from the next downbeat into ${pads[pad].id}. Press it again to stop (it ends on a bar line).`, 0);
       else if (open) say(`${what}: recording into ${pads[pad].id}. Press it again to stop.`, 0);
-      else say(`${what}: ${capBars} bar${capBars > 1 ? 's' : ''} from the next downbeat into ${pads[pad].id}`, 0);
+      else say(`${what}: ${capBars} bar${capBars > 1 ? 's' : ''} from the next downbeat into ${pads[pad].id}, then it stops (choose Free to record until you press it again)`, 0);
     } catch (e) {
       say(String(e), 9000);
     }
@@ -576,6 +605,11 @@
       return;
     }
     if (e.key === '?') { help = !help; return; }
+    if (synthHere) {
+      // The synth is in front: the laptop keys play it and never the pads.
+      if (!e.shiftKey && synthPanel?.keyDown(e)) e.preventDefault();
+      return;
+    }
     const i = CODES.indexOf(e.code);
     if (i < 0) return;
     e.preventDefault();
@@ -584,18 +618,20 @@
     if (!held.has(i)) { held.add(i); hit(i); }
   }
   function keyup(e) {
+    synthPanel?.keyUp(e);
     if (typing(e)) return;
+    // Only pads this keyboard started (in the Synth view the keys never start pads).
     const i = CODES.indexOf(e.code);
-    if (i >= 0) { held.delete(i); release(i); }
+    if (i >= 0 && held.has(i)) { held.delete(i); release(i); }
   }
 </script>
 
-<svelte:window onkeydown={keydown} onkeyup={keyup} />
+<svelte:window onkeydown={keydown} onkeyup={keyup} onblur={() => synthPanel?.releaseAll()} />
 
 <header class="top view-{layout}" class:help class:panehead={!!pane}>
         <div class="title">
     <div class="name">
-      <h1>Subsuelo{#if pane}<span class="panename">{` · ${pane === 'code' ? 'Code' : 'Pads'}`}</span>{/if}</h1>
+      <h1>Subsuelo{#if pane}<span class="panename">{` · ${{ code: 'Code', pads: 'Pads', synth: 'Synth' }[pane] ?? pane}`}</span>{/if}</h1>
       {#if isMain}
         <span class="pname" title={project.path ?? 'Not saved yet'}>{project.name}{#if dirty}<i class="dirty" aria-label="unsaved changes">•</i>{/if}</span>
       {/if}
@@ -607,12 +643,13 @@
     <span class:warn={status.xruns > 0} title="Audio dropouts reported by the driver">{status.xruns} dropouts</span>
     {#if audio}<span class="hint" title="Output device">{audio.device} · {(audio.sample_rate / 1000).toFixed(1)} kHz · buffer {audio.buffer} · samples {memory.toFixed(1)} MB</span>{/if}
         {#if isMain}
-      <div class="seg small" role="group" aria-label="View" class:disabled={anyDetached} title={anyDetached ? 'Views are fixed while a pane is in its own window' : ''}>
-        {#each VIEWS as [v, label]}<button class:on={view === v} disabled={anyDetached} onclick={() => (view = v)}>{label}</button>{/each}
+      <div class="seg small" role="group" aria-label="View" title={anyDetached ? 'Some views are fixed while a pane is in its own window' : ''}>
+        {#each VIEWS as [v, label]}<button class:on={layout === v} disabled={viewDisabled(v)} onclick={() => (view = v)}>{label}</button>{/each}
       </div>
       {#if engine.inTauri}
         <button class="btn small" class:on={detached.pads} onclick={() => (detached.pads ? dockPane('pads') : detachPane('pads'))} title="Open the pads in their own window">{detached.pads ? 'Dock pads' : 'Pads window'}</button>
         <button class="btn small" class:on={detached.code} onclick={() => (detached.code ? dockPane('code') : detachPane('code'))} title="Open the code in its own window (for a projector)">{detached.code ? 'Dock code' : 'Code window'}</button>
+        <button class="btn small" class:on={detached.synth} onclick={() => (detached.synth ? dockPane('synth') : detachPane('synth'))} title="Open the synth in its own window (its laptop keys play the synth while it's in front)">{detached.synth ? 'Dock synth' : 'Synth window'}</button>
       {/if}
         {:else}
       {#if pane === 'code'}
@@ -628,8 +665,8 @@
       onnew={newProject} onopen={() => files.pickProject().then(openProject)} onrecent={openProject}
       onsave={() => saveProject()} onsaveas={() => saveProject(true)}
       onexport={() => (showExport = !showExport)} onsettings={() => (showMidi = !showMidi)}
-      synthOpen={showSynth} inputsOpen={showInputs} {help}
-      onsynth={() => (showSynth = !showSynth)} oninputs={() => (showInputs = !showInputs)} onhelp={() => (help = !help)} />
+      synthOpen={synthHere || detached.synth} inputsOpen={showInputs} {help}
+      onsynth={openSynth} oninputs={() => (showInputs = !showInputs)} onhelp={() => (help = !help)} />
     </div>
   </div>
 </header>
@@ -667,8 +704,8 @@
     {#if linkNote}<p class="banner">{linkNote}</p>{/if}
     {#if notice}<p class="banner notice" role="status">{notice}</p>{/if}
 
-        {#if showSynth && isMain && synth}
-    <section class="unit"><SynthPanel bind:synth {lk} /></section>
+  {#if synthHere && synth}
+    <section class="unit synthunit"><SynthPanel bind:this={synthPanel} bind:synth {lk} onedit={() => (synthEdited = performance.now())} /></section>
   {/if}
 
   {#if showInputs && isMain}
@@ -694,7 +731,7 @@
     </section>
   {/if}
 
-    <div class="work">
+    <div class="work" class:hidden={synthHere}>
     {#if showKit}
   <section class="unit grid2 kit">
     <div>
@@ -752,10 +789,11 @@
         {#each CAPS as [k, label, tip]}
           <button class="btn hot" class:on={arm === k} class:live={cap?.kind === k} title={tip} onclick={() => toggleArm(k)}>{label}</button>
         {/each}
-        <div class="seg small" role="group" aria-label="Capture length in bars" title="Length when the transport is playing">
+        <div class="seg small" role="group" aria-label="Capture length in bars" title="How long REC and RESAMPLE record while the transport plays (stopped, they record until you press the pad again)">
           {#each [1, 2, 4, 8, 16, 32] as n}<button class:on={capBars === n} onclick={() => (capBars = n)}>{n}</button>{/each}
+          <button class:on={capBars === 0} title="Record until you press the pad again (up to 2 minutes); while playing it starts on the downbeat and ends on a bar line" onclick={() => (capBars = 0)}>Free</button>
         </div>
-        <span class="unit-label">bars</span>
+        <span class="unit-label">{capBars === 0 ? 'until pressed' : 'bars'}</span>
         <span class="hint">Keys 1–4 · Q–R · A–F · Z–V · Shift mutes · Space plays · ⌘Z undo · Esc stops sounds · ? help</span>
       </div>
       <div class="pads">
@@ -814,6 +852,7 @@
   .stage .banner { margin: 0; }
   .btn.rec.on { background: var(--acc); color: var(--accink); }
     .work { display: grid; gap: 18px; }
+  .work.hidden { display: none; }
     .stage.view-split, .top.view-split { max-width: 1680px; }
   .view-split .work { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
   .view-split .grid2 { grid-template-columns: minmax(0, 1fr); }

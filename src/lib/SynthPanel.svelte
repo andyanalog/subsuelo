@@ -1,10 +1,11 @@
 <script>
-  // The built-in synth: presets, every setting, and a keyboard to play it.
-  // A MIDI keyboard on channel 5 plays it too.
+  // The built-in synth: presets, every setting, and a keyboard to play it: on screen, with the
+  // laptop's keys (while the Synth view or window is the one in front) or a MIDI keyboard on channel 5.
+  import { onDestroy } from 'svelte';
   import Knob from './Knob.svelte';
   import * as engine from './engine.js';
 
-  let { synth = $bindable(), lk = () => ({}) } = $props();
+  let { synth = $bindable(), lk = () => ({}), onedit = () => {} } = $props();
 
   const WAVES = [['saw', 'Saw'], ['square', 'Square'], ['triangle', 'Tri'], ['sine', 'Sine']];
   const BASE = { wave1: 'saw', wave2: 'saw', osc2: 0.5, detune: 8, osc2_octave: 0, sub: 0.2, noise: 0, cutoff: 0.55, resonance: 0.25, env_amount: 0.3, key_track: 0.5, velocity: 0.3, attack: 0.005, decay: 0.3, sustain: 0.7, release: 0.25, f_attack: 0.005, f_decay: 0.35, f_sustain: 0.2, f_release: 0.3, glide: 0, drive: 0, level: 0.7, delay: 0, reverb: 0.15, octave: 0 };
@@ -27,9 +28,11 @@
 
   function set(param, v) {
     synth[param] = v;
+    onedit();
     engine.setSynthParam(param, v);
   }
   async function setAll(cfg) {
+    onedit();
     const r = await engine.setSynth(cfg);
     synth = r ?? cfg;
   }
@@ -54,12 +57,46 @@
     held = h;
     engine.synthNote(n, 0);
   }
+
+  // Laptop keys, like most music apps: the A row plays white keys from the keyboard's lowest C,
+  // the row above the black keys; Z / X move an octave down / up.
+  const LAPTOP = { KeyA: 0, KeyW: 1, KeyS: 2, KeyE: 3, KeyD: 4, KeyF: 5, KeyT: 6, KeyG: 7, KeyY: 8, KeyH: 9, KeyU: 10, KeyJ: 11, KeyK: 12, KeyO: 13, KeyL: 14, KeyP: 15, Semicolon: 16, Quote: 17 };
+  const typed = new Map(); // key code → the note it started (kept even if the octave changes)
+  /** A key went down in this window. Returns true if the synth took it. */
+  export function keyDown(e) {
+    if (e.code === 'KeyZ' || e.code === 'KeyX') {
+      if (!e.repeat) base = Math.min(96, Math.max(12, base + (e.code === 'KeyX' ? 12 : -12)));
+      return true;
+    }
+    const off = LAPTOP[e.code];
+    if (off === undefined) return false;
+    if (e.repeat || typed.has(e.code)) return true;
+    const n = base + off;
+    typed.set(e.code, n);
+    held = new Set(held).add(n);
+    engine.synthNote(n, 100);
+    return true;
+  }
+  /** A key came up. Returns true if it was one of the synth's. */
+  export function keyUp(e) {
+    const n = typed.get(e.code);
+    if (n === undefined) return e.code in LAPTOP;
+    typed.delete(e.code);
+    if (![...typed.values()].includes(n)) up(n);
+    return true;
+  }
+  /** Let go of every key (the window lost focus, the view changed). */
+  export function releaseAll() {
+    for (const n of new Set(typed.values())) up(n);
+    typed.clear();
+  }
+  onDestroy(releaseAll);
 </script>
 
 <div class="synth">
   <div class="head">
     <b>Synth</b>
-    <span class="note">Plays from a MIDI keyboard on channel 5, or the keys below.</span>
+    <span class="note">Play it with the laptop keys (<kbd>A</kbd>–<kbd>'</kbd>, black keys on <kbd>W E T Y U O P</kbd>, <kbd>Z</kbd> <kbd>X</kbd> octave), the keys below, or a MIDI keyboard on channel 5.</span>
     <div class="seg" role="group" aria-label="Presets">
       {#each Object.keys(PRESETS) as name}<button onclick={() => setAll({ ...PRESETS[name] })}>{name}</button>{/each}
     </div>
@@ -141,6 +178,7 @@
   .synth { display: grid; gap: 14px; font-size: 13px; color: var(--mut); }
   .head { display: flex; gap: 10px 14px; align-items: center; flex-wrap: wrap; }
   .head b { color: var(--ink); font-size: 15px; }
+  .note kbd { font: inherit; font-size: 12px; color: var(--ink); background: var(--well); border-radius: 5px; padding: 1px 5px; }
   .head .seg { margin-left: auto; }
   .groups { display: flex; flex-wrap: wrap; gap: 18px 28px; }
   .group { display: grid; gap: 8px; align-content: start; }

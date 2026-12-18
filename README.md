@@ -10,13 +10,13 @@ Native Rust audio engine, Svelte interface in a Tauri window. Open source (GPL-3
 2. Open Subsuelo. The first time, macOS stops it, because the app isn't signed with an Apple Developer ID yet. Go to **System Settings → Privacy & Security**, scroll down to the message about Subsuelo and click **Open Anyway**, then **Open**. You only do this once per version.
 3. Press **Play**, hit the pads (keys `1–4`, `Q–R`, `A–F`, `Z–V`), and open the **Code** view to start live coding. The first time you record, macOS asks for microphone access.
 
-Projects, Export, the Synth and Inputs panels, Settings, colors and Help are in the **☰** menu at the top right.
+Projects, Export, the Inputs panel, Settings, colors and Help are in the **☰** menu at the top right.
 
-## What it does (0.4)
+## What it does (0.5)
 - **Pads**: 4 banks × 16 pads of samples (drop audio files, or record them). One shot, gate or loop, reverse, pitch, trim and crop. Per pad: level, pan, drive, delay and reverb sends, a filter, a 3-band EQ and sidechain ducking.
 - **Sequencing**: a step sequencer on every pad, 16 steps (one bar) or 32 (two bars), with a velocity per step, plus code patterns (below) that switch on the bar line. Swing, metronome, step recording. MIDI controllers play pads with velocity.
-- **Synth**: 16-voice synth with presets; play it from a MIDI keyboard (channel 5), the on-screen keyboard or code.
-- **Live input**: up to 4 input strips (an interface or the Mac's microphone) with monitoring, an output level, sends, a vocal chain (gate, filter/EQ, compressor, de-esser) and voice effects: hard tune to a key, a harmonizer that sings the synth notes you play or code (or fixed intervals), and a vocoder. REC, RESAMPLE, SKIP BACK and OVERDUB capture into pads, bar-exact while playing (1 to 32 bars, or up to 2 minutes when stopped).
+- **Synth**: 16-voice synth with presets, in its own view or window; play it with the laptop keys, a MIDI keyboard (channel 5), the on-screen keyboard or code.
+- **Live input**: up to 4 input strips (an interface or the Mac's microphone) with monitoring, an output level, sends, a vocal chain (gate, filter/EQ, compressor, de-esser) and voice effects: hard tune to a key, a harmonizer that sings the synth notes you play or code (or fixed intervals), and a vocoder. REC, RESAMPLE, SKIP BACK and OVERDUB capture into pads, bar-exact while playing (1 to 32 bars, or Free: until you press the pad again, up to 2 minutes).
 - **Master**: DJ filter, bit crush, tempo-synced delay, reverb, volume.
 - **With other gear**: MIDI in/out (every hit is a note, Drum Rack layout), MIDI clock in/out, Ableton Link, MIDI learn on every knob, stem outputs, offline export (stems, .mid, samples).
 - **Code view**: a `// session` block that mirrors the pads both ways, tokens that light up as they play, a spectrum behind the code, detachable Code and Pads windows, six themes.
@@ -90,7 +90,7 @@ git tag vx.y.z && git push origin vx.y.z
 GitHub Actions builds the universal `.dmg` and publishes it on the Releases page (the release notes come from that CHANGELOG section); the Download link above then serves it. Every push also runs the checks (formatting, lint, tests, the stress test).
 
 ## Keys
-`1–4`, `Q–R`, `A–F`, `Z–V` play the 16 pads of the current bank · `Shift` + key mutes · `Shift`+click a step fills or clears them all · `↑`/`↓` on a lit step changes its velocity · `Space` play/stop · `Cmd+Enter` runs the code · `Cmd+.` hushes patterns · `Cmd+Z` / `Shift+Cmd+Z` undo/redo (outside the editor) · `Cmd+S` / `Cmd+O` / `Cmd+N` save/open/new project · `Esc` stops sounds, disarms or cancels a capture (or leaves the editor) · `?` help.
+In the Pads view `1–4`, `Q–R`, `A–F`, `Z–V` play the 16 pads of the current bank; in the Synth view (or window) `A`–`'` and `W E T Y U O P` play the synth and `Z` / `X` change octave · `Shift` + key mutes · `Shift`+click a step fills or clears them all · `↑`/`↓` on a lit step changes its velocity · `Space` play/stop · `Cmd+Enter` runs the code · `Cmd+.` hushes patterns · `Cmd+Z` / `Shift+Cmd+Z` undo/redo (outside the editor) · `Cmd+S` / `Cmd+O` / `Cmd+N` save/open/new project · `Esc` stops sounds, disarms or cancels a capture (or leaves the editor) · `?` help.
 
 ## Recording
 REC records from your audio input, RESAMPLE from the master output, SKIP BACK grabs what just played, OVERDUB records one pass from your input over a playing loop pad. Arm one, then press a pad. While playing, REC and RESAMPLE start on the next downbeat and record 1, 2, 4 or 8 bars as a loop; when stopped they record until you press the pad again. The first REC asks for microphone access: when running with `npm run app`, macOS asks on behalf of your terminal app (allow it in System Settings → Privacy & Security → Microphone). The built app asks for itself.
