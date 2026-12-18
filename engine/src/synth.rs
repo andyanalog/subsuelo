@@ -172,6 +172,9 @@ pub struct Synth {
     rng: Rng,
     /// The last note played (where glide starts from).
     last_freq: f32,
+    /// This block's sound before the level knob and ducking: the vocoder's carrier
+    /// (so it works with the synth turned down). The engine reads and clears it.
+    pub carrier: Box<[f32]>,
 }
 
 fn note_freq(note: f32) -> f32 {
@@ -212,6 +215,7 @@ impl Synth {
             age: 0,
             rng: Rng::new(0x5eed),
             last_freq: 0.0,
+            carrier: vec![0.0; crate::MAX_BLOCK].into_boxed_slice(),
         }
     }
 
@@ -225,6 +229,26 @@ impl Synth {
             .iter()
             .filter(|v| v.active() && v.amp.stage != Stage::Release)
             .count()
+    }
+
+    /// Notes held now (sounding, not releasing), lowest first, as heard (with the octave
+    /// setting). Fills `out`, returns how many.
+    pub fn held_notes(&self, out: &mut [u8]) -> usize {
+        let shift = 12 * self.params.octave as i32;
+        let mut n = 0;
+        for v in self
+            .voices
+            .iter()
+            .filter(|v| v.active() && v.amp.stage != Stage::Release)
+        {
+            let note = (v.note as i32 + shift).clamp(0, 127) as u8;
+            if n < out.len() && !out[..n].contains(&note) {
+                out[n] = note;
+                n += 1;
+            }
+        }
+        out[..n].sort_unstable();
+        n
     }
 
     pub fn note_on(&mut self, note: u8, velocity: u8) {
@@ -322,6 +346,7 @@ impl Synth {
         }
         let drive = Drive::new(p.drive);
         let gain = p.level * drive_trim(p.drive) * 0.5;
+        let carrier_gain = drive_trim(p.drive) * 0.5;
         let detune = 2f32.powf(p.detune / 1200.0) * 2f32.powi(p.osc2_octave as i32);
         let glide = if p.glide > 0.0 {
             1.0 - (-1.0 / (p.glide * sr / 4.0)).exp()
@@ -371,7 +396,11 @@ impl Synth {
                 let v2 = v.ic2 + a2 * v.ic1 + a3 * v3;
                 v.ic1 = 2.0 * v1 - v.ic1;
                 v.ic2 = 2.0 * v2 - v.ic2;
-                let mut y = drive.process(v2 * 0.5) * gain * amp * (0.5 + 0.5 * v.velocity);
+                let y0 = drive.process(v2 * 0.5) * amp * (0.5 + 0.5 * v.velocity);
+                if let Some(c) = self.carrier.get_mut(i) {
+                    *c += y0 * carrier_gain;
+                }
+                let mut y = y0 * gain;
                 if let Some(d) = duck {
                     y *= d[i];
                 }

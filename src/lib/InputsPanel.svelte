@@ -13,10 +13,30 @@
   const VOCAL = { gate: 0.3, filter: 0.68, low: -2, mid: 0, high: 3, comp: 0.5, deess: 0.4 };
   const chainOn = (s) => Object.keys(CHAIN_OFF).some((k) => (s[k] ?? CHAIN_OFF[k]) !== CHAIN_OFF[k]);
   let open = $state([false, false, false, false]);
+
+  // Voice effects per strip (hard tune, harmonizer, vocoder), all off by default.
+  const FX_OFF = { tune: 0, key: 0, scale: 0, harmony: 0, chord: 2, harmony_level: 0.7, vocoder: 0, carrier: 0 };
+  const FX_PRESETS = {
+    'A Million Voices': { tune: 0.85, harmony: 1, harmony_level: 0.8, vocoder: 0 },
+    'Hard tune': { tune: 1, harmony: 0, vocoder: 0 },
+    Choir: { tune: 0.6, harmony: 2, chord: 4, harmony_level: 0.6, vocoder: 0 },
+    Robot: { tune: 0, harmony: 0, vocoder: 1, carrier: 1 },
+  };
+  const KEYS = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
+  const SCALES = ['Chromatic', 'Major', 'Minor', 'Major pentatonic', 'Minor pentatonic', 'Dorian'];
+  const CHORDS = ['Octave down', 'Third up', 'Third + fifth', 'Fifth + octave', 'Choir (low octave, third, fifth)', 'Octaves'];
+  const fxOn = (s) => (s.tune ?? 0) > 0 || (s.harmony ?? 0) > 0 || (s.vocoder ?? 0) > 0;
+  let fxOpen = $state([false, false, false, false]);
+  function setFx(i, values) {
+    Object.assign(strips[i], values);
+    push(i);
+  }
   // Older saved strips: fill in the chain settings.
   $effect.pre(() => {
     for (let i = 0; i < strips.length; i++) {
       if (strips[i].comp === undefined) strips[i] = { ...CHAIN_OFF, ...strips[i] };
+      if (strips[i].tune === undefined) strips[i] = { ...FX_OFF, ...strips[i] };
+      if (strips[i].out === undefined) strips[i] = { ...strips[i], out: 1 };
     }
   });
   function setChain(i, values) {
@@ -26,6 +46,19 @@
   const offFmt = (v) => (v < 0.01 ? 'Off' : `${Math.round(v * 100)}%`);
 
   let error = $state('');
+  // When each strip's input opened, and the last time it carried sound: a strip that hasn't
+  // carried any sound since it opened is almost always macOS blocking the microphone.
+  const since = [0, 0, 0, 0];
+  const lastSound = [0, 0, 0, 0];
+  let silent = $state(false);
+  $effect(() => {
+    const t = setInterval(() => {
+      const now = Date.now();
+      peaks.forEach((p, i) => { if (p > 0) lastSound[i] = now; });
+      silent = strips.some((s, i) => s.on && since[i] && now - since[i] > 3000 && lastSound[i] < since[i]);
+    }, 500);
+    return () => clearInterval(t);
+  });
   const db = (g) => (g <= 0.001 ? '−∞' : `${(20 * Math.log10(g)).toFixed(1)} dB`);
 
   // Choices: every single channel, then every pair.
@@ -40,7 +73,18 @@
     timers[i] = setTimeout(async () => {
       try {
         const info = await engine.setInputStrip(i, $state.snapshot(strips[i]), openNow);
-        if (info?.channels) channels = Math.min(8, info.channels);
+        if (info?.channels) {
+          channels = Math.min(8, info.channels);
+          // A route the device doesn't have (a stereo pair saved with an interface, now a
+          // mono built-in microphone): fall back to its first channel.
+          for (const s of strips) {
+            if (s.on && (s.left >= channels || s.right >= channels)) {
+              s.left = 0;
+              s.right = Math.min(1, channels - 1);
+            }
+          }
+        }
+        if (info) since[i] = Date.now();
         error = '';
       } catch (e) {
         error = String(e);
@@ -61,7 +105,7 @@
     const used = new Set(strips.filter((s) => s.on).flatMap((s) => [s.left, s.right]));
     let c = 0;
     while (used.has(c) && c < channels - 1) c++;
-        strips[i] = { on: true, left: c, right: c, gain: 1, monitor: false, drive: 0, delay: 0, reverb: 0, ...CHAIN_OFF };
+        strips[i] = { on: true, left: c, right: c, gain: 1, monitor: false, drive: 0, delay: 0, reverb: 0, out: 1, ...CHAIN_OFF, ...FX_OFF };
     push(i);
   }
   function remove(i) {
@@ -88,6 +132,7 @@
     <button class="btn small" disabled={strips.every((s) => s.on)} onclick={add}>Add input</button>
   </div>
   {#if error}<p class="note err">{error}</p>{/if}
+  {#if silent && !error}<p class="note err">No sound is coming in. If it's the Mac's microphone, allow Subsuelo in System Settings → Privacy &amp; Security → Microphone, then turn the input off and on.</p>{/if}
   {#each strips as s, i}
     {#if s.on}
       <div class="strip">
@@ -103,7 +148,9 @@
         <Knob label="Drive" def={0} color="var(--c-kick)" bind:value={strips[i].drive} fmt={(v) => (v < 0.01 ? 'Off' : `${Math.round(v * 100)}%`)} onchange={() => push(i)} />
         <Knob label="Delay" def={0} color="var(--c-hat)" bind:value={strips[i].delay} onchange={() => push(i)} />
         <Knob label="Reverb" def={0} color="var(--c-mel)" bind:value={strips[i].reverb} onchange={() => push(i)} />
+        <Knob label="Out" min={0} max={2} def={1} origin={1} bind:value={strips[i].out} fmt={db} onchange={() => push(i)} />
                 <button class="btn" class:on={open[i]} class:lit={chainOn(s)} aria-expanded={open[i]} title="Gate, filter, EQ, compressor and de-esser" onclick={() => (open[i] = !open[i])}>Voice</button>
+        <button class="btn" class:on={fxOpen[i]} class:lit={fxOn(s)} aria-expanded={fxOpen[i]} title="Hard tune, harmonizer and vocoder" onclick={() => (fxOpen[i] = !fxOpen[i])}>Effects</button>
         <label class="rec" title="REC records this input"><input type="radio" name="recsource" checked={recSource === i} onchange={() => chooseRec(i)} /> REC</label>
                 <button class="x" aria-label="Remove input {i + 1}" onclick={() => remove(i)}>×</button>
       </div>
@@ -125,6 +172,55 @@
             <button class="btn small" onclick={() => setChain(i, VOCAL)}>Vocal preset</button>
             <button class="btn small" disabled={!chainOn(s)} onclick={() => setChain(i, CHAIN_OFF)}>All off</button>
           </div>
+        </div>
+      {/if}
+      {#if fxOpen[i]}
+        <div class="chain" role="group" aria-label="Voice effects for input {i + 1}">
+          <Knob label="Tune" def={0} color="var(--c-mel)" bind:value={strips[i].tune} fmt={(v) => (v < 0.01 ? 'Off' : v > 0.99 ? 'Robot' : `${Math.round(v * 100)}%`)} onchange={() => push(i)} />
+          <label class="pick">Key
+            <span class="pair">
+              <select aria-label="Key for input {i + 1}" value={s.key} onchange={(e) => setFx(i, { key: +e.currentTarget.value })}>
+                {#each KEYS as k, n}<option value={n}>{k}</option>{/each}
+              </select>
+              <select aria-label="Scale for input {i + 1}" value={s.scale} onchange={(e) => setFx(i, { scale: +e.currentTarget.value })}>
+                {#each SCALES as name, n}<option value={n}>{name}</option>{/each}
+              </select>
+            </span>
+          </label>
+          <label class="pick">Harmony
+            <span class="pair">
+              <select aria-label="Harmony for input {i + 1}" value={s.harmony} onchange={(e) => setFx(i, { harmony: +e.currentTarget.value })}>
+                <option value={0}>Off</option>
+                <option value={1}>Notes you play</option>
+                <option value={2}>Intervals</option>
+              </select>
+              {#if s.harmony === 2}
+                <select aria-label="Harmony intervals for input {i + 1}" value={s.chord} onchange={(e) => setFx(i, { chord: +e.currentTarget.value })}>
+                  {#each CHORDS as name, n}<option value={n}>{name}</option>{/each}
+                </select>
+              {/if}
+            </span>
+          </label>
+          {#if s.harmony > 0}
+            <Knob label="Harmony" def={0.7} color="var(--c-hat)" bind:value={strips[i].harmony_level} fmt={offFmt} onchange={() => push(i)} />
+          {/if}
+          <Knob label="Vocoder" def={0} color="var(--c-kick)" bind:value={strips[i].vocoder} fmt={offFmt} onchange={() => push(i)} />
+          {#if s.vocoder > 0}
+            <label class="pick">Carrier
+              <select aria-label="Vocoder carrier for input {i + 1}" value={s.carrier} onchange={(e) => setFx(i, { carrier: +e.currentTarget.value })}>
+                <option value={0}>Synth</option>
+                <option value={1}>Your pitch</option>
+              </select>
+            </label>
+          {/if}
+          <div class="presets">
+            {#each Object.entries(FX_PRESETS) as [name, values]}<button class="btn small" onclick={() => setFx(i, values)}>{name}</button>{/each}
+            <button class="btn small" disabled={!fxOn(s)} onclick={() => setFx(i, { tune: 0, harmony: 0, vocoder: 0 })}>All off</button>
+          </div>
+          <p class="note fxnote">
+            {#if s.harmony === 1}Harmonies sing the synth notes being played: a MIDI keyboard, the keys in ☰ → Synth, or <code>synth</code> lines in your code. Turn the synth's Level down to hear only your voice.{:else if s.vocoder > 0 && s.carrier === 0}The vocoder makes the synth talk: play or code some synth notes. It works with the synth's Level down.{:else}Tune snaps your voice to the key's notes: low is a gentle glide, all the way up is the robotic sound.{/if}
+            Tuned and harmony voices come out about 30 ms behind your voice (REC makes up for it on a tuned voice).
+          </p>
         </div>
       {/if}
     {/if}
@@ -159,4 +255,9 @@
   .gr-m i { background: var(--acc); }
   .presets { display: grid; gap: 6px; }
   .err { color: var(--acc); }
+  .pick { display: grid; gap: 4px; font-size: 12px; }
+  .pair { display: flex; gap: 6px; }
+  .presets { grid-auto-flow: column; grid-template-rows: repeat(3, auto); }
+  .fxnote { flex-basis: 100%; font-size: 12px; }
+  .fxnote code { color: var(--ink); }
 </style>

@@ -88,7 +88,7 @@
     let showInputs = $state(false);
   let showSynth = $state(false);
   let synth = $state(null);
-    const OFF_STRIP = { on: false, left: 0, right: 1, gain: 1, monitor: false, drive: 0, delay: 0, reverb: 0, gate: 0, filter: 0.5, low: 0, mid: 0, high: 0, comp: 0, deess: 0 };
+    const OFF_STRIP = { on: false, left: 0, right: 1, gain: 1, monitor: false, drive: 0, delay: 0, reverb: 0, out: 1, gate: 0, filter: 0.5, low: 0, mid: 0, high: 0, comp: 0, deess: 0, tune: 0, key: 0, scale: 0, harmony: 0, chord: 2, harmony_level: 0.7, vocoder: 0, carrier: 0 };
     let strips = $state(json('strips', [{ ...OFF_STRIP, on: true }, { ...OFF_STRIP }, { ...OFF_STRIP }, { ...OFF_STRIP }]).map((s) => ({ ...OFF_STRIP, ...s })));
   let recSource = $state(Number(store.get('recSource', '0')));
   let inChannels = $state(Number(store.get('inChannels', '2')));
@@ -753,7 +753,7 @@
           <button class="btn hot" class:on={arm === k} class:live={cap?.kind === k} title={tip} onclick={() => toggleArm(k)}>{label}</button>
         {/each}
         <div class="seg small" role="group" aria-label="Capture length in bars" title="Length when the transport is playing">
-          {#each [1, 2, 4, 8] as n}<button class:on={capBars === n} onclick={() => (capBars = n)}>{n}</button>{/each}
+          {#each [1, 2, 4, 8, 16, 32] as n}<button class:on={capBars === n} onclick={() => (capBars = n)}>{n}</button>{/each}
         </div>
         <span class="unit-label">bars</span>
         <span class="hint">Keys 1–4 · Q–R · A–F · Z–V · Shift mutes · Space plays · ⌘Z undo · Esc stops sounds · ? help</span>

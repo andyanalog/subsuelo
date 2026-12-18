@@ -188,11 +188,16 @@ pub struct InputStrip {
     pub gain: f32,
     /// Hear it through Subsuelo's master.
     pub monitor: bool,
+    /// How much of it goes to the master and the delay/reverb sends (after everything else;
+    /// 1 = as is, up to 2 = +6 dB). The input stem, REC and the meter don't change with it.
+    pub out: f32,
     pub drive: f32,
     pub delay: f32,
     pub reverb: f32,
     /// Gate, filter/EQ, compressor, de-esser (all off by default).
     pub vocal: crate::vocal::VocalParams,
+    /// Hard tune, harmonizer, vocoder (all off by default).
+    pub voice: crate::voicefx::VoiceParams,
 }
 
 impl Default for InputStrip {
@@ -203,10 +208,12 @@ impl Default for InputStrip {
             right: 1,
             gain: 1.0,
             monitor: false,
+            out: 1.0,
             drive: 0.0,
             delay: 0.0,
             reverb: 0.0,
             vocal: crate::vocal::VocalParams::default(),
+            voice: crate::voicefx::VoiceParams::default(),
         }
     }
 }

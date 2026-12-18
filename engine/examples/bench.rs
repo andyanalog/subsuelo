@@ -73,9 +73,23 @@ fn main() {
                     high: 3.0,
                 },
             },
+            // Every voice effect: hard tune, four harmonies from held keys, the vocoder.
+            voice: subsuelo_engine::voicefx::VoiceParams {
+                tune: 1.0,
+                scale: 1,
+                harmony: subsuelo_engine::voicefx::HARMONY_KEYS,
+                vocoder: 0.5,
+                ..Default::default()
+            },
             ..Default::default()
         },
     ));
+    for note in [48, 55, 60, 64] {
+        engine.apply(Command::NoteOn {
+            note,
+            velocity: 100,
+        });
+    }
     engine.apply(Command::SetMaster(MasterParam::Filter, 0.3));
     engine.apply(Command::SetMaster(MasterParam::Crush, 0.3));
     assert_eq!(engine.active_voices(), MAX_VOICES);
@@ -122,11 +136,12 @@ fn main() {
     let blocks = (seconds * sr) as usize / block;
     let mut times = Vec::with_capacity(blocks);
     let start = Instant::now();
-    for _ in 0..blocks {
+    for n in 0..blocks {
         // An interface sending stereo input (lands in the input ring), MIDI drained elsewhere.
         for i in 0..block {
             let mut f = [0.0; subsuelo_engine::INPUT_CHANNELS];
-            f[0] = i as f32 * 1e-4;
+            // A sung note: pitch detection and every grain stream at work.
+            f[0] = ((n * block + i) as f32 * 0.035).sin() * 0.3;
             let _ = handle.input.push(f);
         }
         while handle.midi.pop().is_ok() {}
@@ -138,7 +153,7 @@ fn main() {
     let budget = block as f64 / sr as f64;
     times.sort_by(f64::total_cmp);
     let pct = |q: f64| 100.0 * times[((times.len() - 1) as f64 * q) as usize] / budget;
-    println!("{MAX_VOICES} voices + drive + delay + reverb + filter + crush + sequencer + patterns + pad filter/EQ + ducking + monitored input with vocal chain + synth + stems on {ch} outputs + capture rings + MIDI, {block}-frame blocks at {sr} Hz");
+    println!("{MAX_VOICES} voices + drive + delay + reverb + filter + crush + sequencer + patterns + pad filter/EQ + ducking + monitored input with vocal chain + hard tune + 4 harmonies + vocoder + synth + stems on {ch} outputs + capture rings + MIDI, {block}-frame blocks at {sr} Hz");
     println!(
         "rendered {seconds} s of audio in {:.3} s -> {:.0}x faster than real time",
         total,

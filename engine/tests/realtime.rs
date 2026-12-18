@@ -96,6 +96,16 @@ fn audio_callback_does_not_allocate() {
                     high: 4.0,
                 },
             },
+            // Hard tune, harmonies from the keys played below, and the synth vocoder.
+            voice: subsuelo_engine::voicefx::VoiceParams {
+                tune: 0.9,
+                key: 2,
+                scale: 2,
+                harmony: subsuelo_engine::voicefx::HARMONY_KEYS,
+                harmony_level: 0.8,
+                vocoder: 0.4,
+                ..Default::default()
+            },
             ..Default::default()
         },
     ));
@@ -105,6 +115,14 @@ fn audio_callback_does_not_allocate() {
             on: true,
             left: 2,
             right: 3,
+            // Interval harmonies and the buzz vocoder.
+            voice: subsuelo_engine::voicefx::VoiceParams {
+                harmony: subsuelo_engine::voicefx::HARMONY_INTERVALS,
+                chord: 4,
+                vocoder: 0.7,
+                carrier: subsuelo_engine::voicefx::CARRIER_VOICE,
+                ..Default::default()
+            },
             ..Default::default()
         },
     ));
@@ -141,7 +159,9 @@ fn audio_callback_does_not_allocate() {
             // Audio input arriving from an interface, including a burst too big to keep.
             let burst = if block == 120 { 20_000 } else { 128 };
             for i in 0..burst {
-                let _ = handle.input.push(frame8(i as f32 * 1e-5, 0.0));
+                // A sung note (so pitch is found and every voice effect works).
+                let x = ((block * 128 + i) as f32 * 0.035).sin() * 0.3;
+                let _ = handle.input.push(frame8(x, 0.0));
             }
             // Chords from a keyboard: more notes than voices, releases.
             if block % 7 == 0 {

@@ -17,6 +17,7 @@ pub mod status;
 pub mod synth;
 pub mod tone;
 pub mod vocal;
+pub mod voicefx;
 
 use std::sync::Arc;
 
@@ -35,6 +36,8 @@ pub const PADS: usize = 64;
 pub const MAX_VOICES: usize = 64;
 /// Internal render block. Larger driver buffers are processed in chunks of this size.
 pub const MAX_BLOCK: usize = 1024;
+/// Vocoder carrier history (a power of two, at least two blocks).
+const CARRIER_RING: usize = 4 * MAX_BLOCK;
 /// Commands handled per callback, so a flood of messages can't blow the time budget.
 const MAX_COMMANDS_PER_CALLBACK: usize = 512;
 /// Events scheduled inside one render block (steps + pattern hits + clicks).
@@ -209,6 +212,8 @@ const STEM_INPUT: usize = 14;
 pub const RING_SECONDS: f32 = 30.0;
 /// Input frames allowed to queue before old ones are dropped (about 0.3 s at 48 kHz).
 const INPUT_BACKLOG: usize = 16_384;
+/// Input frames kept in hand beyond one block, against the two devices' callbacks jittering.
+const INPUT_MARGIN: usize = 48;
 
 #[derive(Debug, Clone, Copy)]
 struct Scheduled {
@@ -297,10 +302,20 @@ pub struct Engine {
     strips: [InputStrip; INPUT_STRIPS],
     /// Each strip's vocal chain state.
     vocals: [vocal::Vocal; INPUT_STRIPS],
+    voicefx: [voicefx::VoiceFx; INPUT_STRIPS],
+    /// The synth's recent sound (pre-level), for the vocoder: written after each block,
+    /// read by the next one (a block late, which a vocoder can't hear).
+    carrier: Box<[f32]>,
+    carrier_w: usize,
     synth: synth::Synth,
     rec_source: usize,
     /// Engine frame the next input frame is written at (`None` until input first arrives).
     in_cursor: Option<u64>,
+    /// Input queue control: the lowest fill seen at a block's start in this window, frames
+    /// counted, and spare frames still to drop (so monitoring stays as close as it can).
+    in_low: usize,
+    in_seen: usize,
+    in_trim: usize,
     master_ring: Arc<ring::CaptureRing>,
     input_ring: Arc<ring::CaptureRing>,
     status: Arc<EngineStatus>,
@@ -372,6 +387,9 @@ impl Engine {
             in_len: 0,
             // Strip 1 = channels 1–2 (what REC recorded before strips existed), not monitored.
             vocals: [vocal::Vocal::new(sample_rate); INPUT_STRIPS],
+            voicefx: std::array::from_fn(|_| voicefx::VoiceFx::new(sample_rate)),
+            carrier: vec![0.0; CARRIER_RING].into_boxed_slice(),
+            carrier_w: 0,
             strips: [
                 InputStrip {
                     on: true,
@@ -384,6 +402,9 @@ impl Engine {
             rec_source: 0,
             synth: synth::Synth::new(),
             in_cursor: None,
+            in_low: usize::MAX,
+            in_seen: 0,
+            in_trim: 0,
             master_ring,
             input_ring,
             frames: 0,
@@ -524,6 +545,7 @@ impl Engine {
                         ..strip
                     };
                     self.vocals[k as usize].configure(&strip.vocal);
+                    self.voicefx[k as usize].configure(&strip.voice);
                 }
             }
             Command::SetRecSource(k) => self.rec_source = (k as usize).min(INPUT_STRIPS - 1),
@@ -1136,19 +1158,43 @@ impl Engine {
     }
 
     /// Take this block's input (up to `n` frames) from the queue, on the engine's clock.
+    ///
+    /// Monitoring latency is whatever sits in the queue, so it's kept near the minimum: the
+    /// lowest fill at a block's start over a quarter second, less one block and a small margin,
+    /// is spare. A lot of spare (a burst when the input opened, a hiccup) goes at once; a
+    /// little (two devices' clocks drifting) goes a frame or two per block, which can't be heard.
     fn take_input(&mut self, n: usize) {
         self.in_len = 0;
         let mut avail = self.input.slots();
-        if avail == 0 {
-            return;
-        }
-        // Too much queued (the input ran ahead): drop the oldest, keep about one block.
+        // Too much queued (the input ran far ahead): drop the oldest, keep about one block.
         if avail > INPUT_BACKLOG {
             let drop = avail - n;
             if let Ok(chunk) = self.input.read_chunk(drop) {
                 chunk.commit_all();
             }
             avail = n;
+            self.in_trim = 0;
+        }
+        self.in_low = self.in_low.min(avail);
+        self.in_seen += n;
+        if self.in_seen as f32 >= self.sr * 0.25 {
+            self.in_trim = self.in_low.saturating_sub(n + INPUT_MARGIN);
+            self.in_low = usize::MAX;
+            self.in_seen = 0;
+        }
+        if self.in_trim > 0 && avail > n {
+            let big = (self.sr * 0.004) as usize;
+            let drop = if self.in_trim > big { self.in_trim } else { 2 }
+                .min(self.in_trim)
+                .min(avail - n);
+            if let Ok(chunk) = self.input.read_chunk(drop) {
+                chunk.commit_all();
+            }
+            avail -= drop;
+            self.in_trim -= drop;
+        }
+        if avail == 0 {
+            return;
         }
         let k = avail.min(n);
         for i in 0..k {
@@ -1178,6 +1224,14 @@ impl Engine {
                 continue;
             }
             let chain = !self.vocals[si].is_off();
+            let fx = !self.voicefx[si].is_off();
+            if fx {
+                let mut held = [0u8; voicefx::HARMONY_VOICES];
+                let n = self.synth.held_notes(&mut held);
+                self.voicefx[si].set_keys(&held[..n]);
+            }
+            // The carrier's last k frames (the previous block's synth).
+            let car0 = (self.carrier_w + CARRIER_RING - k) % CARRIER_RING;
             let mut reduction = 0.0f32;
             let drive = Drive::new(strip.drive);
             let g = strip.gain * drive_trim(strip.drive);
@@ -1192,14 +1246,19 @@ impl Engine {
                     (l, r) = self.vocals[si].process(l, r);
                     reduction = reduction.max(self.vocals[si].reduction);
                 }
+                if fx {
+                    let c = self.carrier[(car0 + i) % CARRIER_RING];
+                    (l, r) = self.voicefx[si].process(l, r, c);
+                }
                 peak = peak.max(l.abs()).max(r.abs());
                 if strip.monitor {
-                    self.dry_l[i] += l;
-                    self.dry_r[i] += r;
-                    self.dsend_l[i] += l * strip.delay;
-                    self.dsend_r[i] += r * strip.delay;
-                    self.rsend_l[i] += l * strip.reverb;
-                    self.rsend_r[i] += r * strip.reverb;
+                    let (ol, or) = (l * strip.out, r * strip.out);
+                    self.dry_l[i] += ol;
+                    self.dry_r[i] += or;
+                    self.dsend_l[i] += ol * strip.delay;
+                    self.dsend_r[i] += or * strip.delay;
+                    self.rsend_l[i] += ol * strip.reverb;
+                    self.rsend_r[i] += or * strip.reverb;
                 }
                 if self.stems_on {
                     self.stems[STEM_INPUT * MAX_BLOCK + i] += l;
@@ -1248,6 +1307,12 @@ impl Engine {
             self.fire(e);
         }
         self.render_voices(t, n);
+        // Keep the synth's sound for the vocoder, and clear it for the next block.
+        for i in 0..n {
+            self.carrier[self.carrier_w] = self.synth.carrier[i];
+            self.carrier_w = (self.carrier_w + 1) % CARRIER_RING;
+        }
+        self.synth.carrier[..n].fill(0.0);
         self.now_frame = self.frames + n as u64;
         self.finish_notes();
         self.frames += n as u64;
@@ -2069,6 +2134,222 @@ mod tests {
         e.apply(Command::PadDown(0));
         e.process_interleaved(&mut out, ch);
         assert!(frame(&out, 200, 2) > 0.3 && frame(&out, 200, 4).abs() < 1e-6);
+    }
+
+    /// A sung "ah" at `hz` (pulses through two formants), loud like a real mic.
+    fn sung(hz: f32, frames: usize) -> Vec<f32> {
+        use crate::dsp::{Biquad, FilterKind};
+        let mut f1 = Biquad::new(FilterKind::BandPass, SR, 700.0, 4.0);
+        let mut f2 = Biquad::new(FilterKind::BandPass, SR, 1200.0, 5.0);
+        let mut ph = 0.0f32;
+        (0..frames)
+            .map(|_| {
+                ph += hz / SR;
+                let p = if ph >= 1.0 {
+                    ph -= 1.0;
+                    1.0
+                } else {
+                    0.0
+                };
+                (f1.process(p) + f2.process(p)) * 5.0
+            })
+            .collect()
+    }
+
+    /// Run `voice` through strip 1 (monitored, mono channel 1); returns the master's left.
+    fn through_strip(e: &mut Engine, h: &mut EngineHandle, voice: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0; 256 * 2];
+        let mut left = Vec::new();
+        for chunk in voice.chunks(256) {
+            for &x in chunk {
+                let mut f = [0.0; INPUT_CHANNELS];
+                f[0] = x;
+                h.input.push(f).unwrap();
+            }
+            e.process_interleaved(&mut out[..chunk.len() * 2], 2);
+            left.extend(out[..chunk.len() * 2].iter().step_by(2));
+        }
+        left
+    }
+
+    /// Pitch by the first strong autocorrelation dip (cumulative mean normalized, like YIN).
+    fn pitch_hz(x: &[f32]) -> f32 {
+        let sr = SR;
+        let (lo, hi) = ((sr / 1000.0) as usize, (sr / 60.0) as usize);
+        let w = 2048.min(x.len() - hi - 1);
+        let mut d = vec![1.0f32; hi + 2];
+        let mut run = 0.0;
+        for tau in 1..=hi + 1 {
+            let s: f32 = (0..w).map(|j| (x[j] - x[j + tau]).powi(2)).sum();
+            run += s;
+            d[tau] = s * tau as f32 / run.max(1e-12);
+        }
+        let mut t = (lo..hi).find(|&t| d[t] < 0.2).unwrap_or(lo);
+        while t + 1 < hi && d[t + 1] < d[t] {
+            t += 1;
+        }
+        let (a, b, c) = (d[t - 1], d[t], d[t + 1]);
+        let den = a - 2.0 * b + c;
+        let shift = if den.abs() > 1e-12 {
+            0.5 * (a - c) / den
+        } else {
+            0.0
+        };
+        sr / (t as f32 + shift.clamp(-1.0, 1.0))
+    }
+
+    #[test]
+    fn a_strip_with_hard_tune_and_a_vocoder_played_from_the_synth() {
+        let (mut e, mut h) = Engine::new(SR);
+        e.apply(Command::SetMaster(MasterParam::Volume, 1.0));
+        e.apply(Command::SetMaster(MasterParam::DelayReturn, 0.0));
+        e.apply(Command::SetMaster(MasterParam::ReverbReturn, 0.0));
+        let strip = |voice: voicefx::VoiceParams| InputStrip {
+            on: true,
+            left: 0,
+            right: 0,
+            monitor: true,
+            voice,
+            ..InputStrip::default()
+        };
+        // Hard tune, C major: a voice at 227 Hz comes out at A3 (220 Hz).
+        e.apply(Command::SetInputStrip(
+            0,
+            strip(voicefx::VoiceParams {
+                tune: 1.0,
+                scale: 1,
+                ..Default::default()
+            }),
+        ));
+        let out = through_strip(&mut e, &mut h, &sung(227.0, 48_000));
+        let hz = pitch_hz(&out[24_000..]);
+        assert!((hz / 220.0 - 1.0).abs() < 0.02, "tuned to {hz} Hz");
+
+        // Vocoder from the synth: a bright saw holding A2 (110 Hz), turned all the way down
+        // (the vocoder still hears it); the voice sings at 300 Hz.
+        e.apply(Command::SetSynth(synth::SynthParams {
+            wave1: crate::dsp::Wave::Saw,
+            osc2: 0.0,
+            sub: 0.0,
+            cutoff: 1.0,
+            env_amount: 0.0,
+            level: 0.0,
+            ..Default::default()
+        }));
+        e.apply(Command::SetInputStrip(
+            0,
+            strip(voicefx::VoiceParams {
+                vocoder: 1.0,
+                ..Default::default()
+            }),
+        ));
+        e.apply(Command::NoteOn {
+            note: 45,
+            velocity: 127,
+        });
+        let out = through_strip(&mut e, &mut h, &sung(300.0, 24_000));
+        let hz = pitch_hz(&out[8_000..]);
+        assert!((hz / 110.0 - 1.0).abs() < 0.05, "vocoder at {hz} Hz");
+        let rms = (out[8_000..].iter().map(|x| x * x).sum::<f32>() / 16_000.0).sqrt();
+        assert!(rms > 0.02, "vocoder level {rms}");
+    }
+
+    #[test]
+    fn monitoring_latency_settles_near_one_block() {
+        // Input arrives 512 frames at a time; output runs 256-frame blocks. The input opened
+        // with 100 ms already queued, and its clock runs 0.5% fast. The queue must come down
+        // to about one input chunk and stay there, with every block getting a full block.
+        let (mut e, mut h) = Engine::new(SR);
+        e.apply(Command::SetInputStrip(
+            0,
+            InputStrip {
+                on: true,
+                left: 0,
+                right: 0,
+                monitor: true,
+                ..InputStrip::default()
+            },
+        ));
+        let mut out = vec![0.0; 256 * 2];
+        let push = |h: &mut EngineHandle, frames: usize| {
+            for _ in 0..frames {
+                let mut f = [0.0; INPUT_CHANNELS];
+                f[0] = 0.5;
+                h.input.push(f).unwrap();
+            }
+        };
+        push(&mut h, 4_800);
+        let mut owed = 0.0f64;
+        let mut most_queued = 0;
+        // The queue's capacity is twice the backlog; the producer sees the free part.
+        let queued = |h: &EngineHandle| 2 * INPUT_BACKLOG - h.input.slots();
+        for block in 0..(10 * 48_000 / 256) {
+            // The input device's callbacks: 512 frames every other block, 0.5% extra.
+            owed += 256.0 * 1.005;
+            if block % 2 == 1 {
+                let n = owed as usize;
+                push(&mut h, n);
+                owed -= n as f64;
+            }
+            let waiting = queued(&h);
+            e.process_interleaved(&mut out, 2);
+            if block > 48_000 / 256 {
+                // Settled (after a second): full blocks only, and little waiting.
+                assert_eq!(e.in_len, 256, "block {block} got {} frames", e.in_len);
+                most_queued = most_queued.max(waiting);
+            }
+        }
+        // At most one input chunk + one block + the margin (and the drift in between).
+        assert!(
+            most_queued <= 512 + 256 + INPUT_MARGIN + 16,
+            "{most_queued} frames queued"
+        );
+    }
+
+    #[test]
+    fn a_strips_out_level_sets_how_much_reaches_the_master_only() {
+        let (mut e, mut h) = Engine::new(SR);
+        e.apply(Command::SetMaster(MasterParam::Volume, 1.0));
+        e.apply(Command::SetMaster(MasterParam::DelayReturn, 0.0));
+        e.apply(Command::SetMaster(MasterParam::ReverbReturn, 0.0));
+        e.apply(Command::SetStems(true));
+        let mut run = |e: &mut Engine, out_level: f32| {
+            e.apply(Command::SetInputStrip(
+                0,
+                InputStrip {
+                    on: true,
+                    left: 0,
+                    right: 0,
+                    monitor: true,
+                    out: out_level,
+                    ..InputStrip::default()
+                },
+            ));
+            let mut out = vec![0.0; 256 * 18];
+            for _ in 0..8 {
+                for _ in 0..256 {
+                    let mut f = [0.0; INPUT_CHANNELS];
+                    f[0] = 0.25;
+                    h.input.push(f).unwrap();
+                }
+                e.process_interleaved(&mut out, 18);
+            }
+            // Master left (output 1) and the input stem left (output 17), last frame.
+            (out[255 * 18], out[255 * 18 + 16])
+        };
+        let (master, stem) = run(&mut e, 1.0);
+        assert!(
+            (master - 0.25).abs() < 1e-3 && (stem - 0.25).abs() < 1e-3,
+            "{master} {stem}"
+        );
+        let (master, stem) = run(&mut e, 0.5);
+        assert!(
+            (master - 0.125).abs() < 1e-3,
+            "half to the master: {master}"
+        );
+        assert!((stem - 0.25).abs() < 1e-3, "the stem is untouched: {stem}");
+        let (master, _) = run(&mut e, 0.0);
+        assert!(master.abs() < 1e-6);
     }
 
     #[test]

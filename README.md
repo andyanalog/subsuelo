@@ -12,11 +12,11 @@ Native Rust audio engine, Svelte interface in a Tauri window. Open source (GPL-3
 
 Projects, Export, the Synth and Inputs panels, Settings, colors and Help are in the **☰** menu at the top right.
 
-## What it does (0.3)
+## What it does (0.4)
 - **Pads**: 4 banks × 16 pads of samples (drop audio files, or record them). One shot, gate or loop, reverse, pitch, trim and crop. Per pad: level, pan, drive, delay and reverb sends, a filter, a 3-band EQ and sidechain ducking.
 - **Sequencing**: a step sequencer on every pad, 16 steps (one bar) or 32 (two bars), with a velocity per step, plus code patterns (below) that switch on the bar line. Swing, metronome, step recording. MIDI controllers play pads with velocity.
 - **Synth**: 16-voice synth with presets; play it from a MIDI keyboard (channel 5), the on-screen keyboard or code.
-- **Live input**: up to 4 input strips with monitoring, sends and a vocal chain (gate, filter/EQ, compressor, de-esser). REC, RESAMPLE, SKIP BACK and OVERDUB capture into pads, bar-exact while playing.
+- **Live input**: up to 4 input strips (an interface or the Mac's microphone) with monitoring, an output level, sends, a vocal chain (gate, filter/EQ, compressor, de-esser) and voice effects: hard tune to a key, a harmonizer that sings the synth notes you play or code (or fixed intervals), and a vocoder. REC, RESAMPLE, SKIP BACK and OVERDUB capture into pads, bar-exact while playing (1 to 32 bars, or up to 2 minutes when stopped).
 - **Master**: DJ filter, bit crush, tempo-synced delay, reverb, volume.
 - **With other gear**: MIDI in/out (every hit is a note, Drum Rack layout), MIDI clock in/out, Ableton Link, MIDI learn on every knob, stem outputs, offline export (stems, .mid, samples).
 - **Code view**: a `// session` block that mirrors the pads both ways, tokens that light up as they play, a spectrum behind the code, detachable Code and Pads windows, six themes.

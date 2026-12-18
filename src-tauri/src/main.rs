@@ -196,6 +196,9 @@ struct AppState {
     /// The capture in progress (one at a time).
     capture: Mutex<Option<ActiveCapture>>,
     history: Mutex<History>,
+    /// Which input strip REC records, and how late each strip's voice effects make it (frames).
+    rec_source: std::sync::atomic::AtomicU8,
+    strip_fx_latency: [std::sync::atomic::AtomicU64; subsuelo_engine::INPUT_STRIPS],
 }
 
 /// Undo/redo for the kit: snapshots of every pad, master and tempo (samples are shared, not
@@ -301,6 +304,31 @@ struct ActiveCapture {
     heard_at_start: u64,
     /// Overdub: the loop it goes into, and the input latency to add once the pass starts.
     dub: Option<(capture::Dub, Arc<Sample>, u64)>,
+    /// What's been copied out of the ring so far (from `plan.from` up to `read_to`), so a take
+    /// can be longer than the ring holds.
+    got: (Vec<f32>, Vec<f32>),
+    read_to: u64,
+}
+
+impl ActiveCapture {
+    /// Copy what the ring has gained since last time, up to `end`.
+    fn drain(&mut self, ring: &CaptureRing, end: u64) -> Result<(), String> {
+        if self.plan.from == UNTIMED {
+            return Ok(());
+        }
+        let from = self.read_to.max(self.plan.from);
+        let to = end.min(ring.written());
+        if to <= from {
+            return Ok(());
+        }
+        let (l, r) = ring
+            .read(from, to)
+            .ok_or("that audio is no longer held (too long ago)")?;
+        self.got.0.extend_from_slice(&l);
+        self.got.1.extend_from_slice(&r);
+        self.read_to = to;
+        Ok(())
+    }
 }
 
 /// Not known yet (an overdub waiting for the loop to come round).
@@ -334,13 +362,11 @@ fn ring_for(state: &AppState, kind: capture::Kind) -> &Arc<CaptureRing> {
     }
 }
 
-/// Make the recording into the pad's sample. Called once the ring holds `[from, to)`.
-fn finish_capture(state: &AppState, a: &ActiveCapture, to: u64) -> Result<String, String> {
-    let ring = ring_for(state, a.kind);
-    let from = a.plan.from;
-    let (mut l, mut r) = ring
-        .read(from, to)
-        .ok_or("that audio is no longer held (too long ago)")?;
+/// Make the recording into the pad's sample. Called once the ring holds up to `to`.
+fn finish_capture(state: &AppState, a: &mut ActiveCapture, to: u64) -> Result<String, String> {
+    let ring = ring_for(state, a.kind).clone();
+    a.drain(&ring, to)?;
+    let (mut l, mut r) = std::mem::take(&mut a.got);
     if a.kind.uses_input()
         && state
             .input_stats
@@ -409,12 +435,23 @@ fn capture_tick(state: &AppState) -> Option<CaptureState> {
     let written = ring.written();
     let clock = state.master_ring.written();
     let sr = state.sample_rate as u64;
+    let max = (capture::MAX_SECONDS * state.sample_rate) as u64;
     let to = match a.plan.to {
-        Some(to) => to,
-        // Until stopped, but never longer than the ring holds.
-        None if written > a.plan.from + ring.capacity() as u64 - sr => written,
+        Some(to) => to.min(a.plan.from.saturating_add(max)),
+        // Until stopped, but never longer than a recording can be.
+        None if written >= a.plan.from + max => a.plan.from + max,
         None => 0,
     };
+    // Copy out what's come in, so the ring never has to hold the whole take.
+    if let Err(e) = a.drain(&ring.clone(), if to > 0 { to } else { u64::MAX }) {
+        let a = cur.take()?;
+        return Some(CaptureState {
+            pad: Some(a.pad),
+            kind: Some(a.kind),
+            phase: "failed",
+            message: Some(e),
+        });
+    }
     let done = to > 0 && written >= to;
     // Input that stopped arriving (device unplugged): give up 2 s after the end.
     let stalled = a.kind.uses_input()
@@ -436,11 +473,11 @@ fn capture_tick(state: &AppState) -> Option<CaptureState> {
         });
     }
     if done || stalled {
-        let a = cur.take()?;
+        let mut a = cur.take()?;
         let res = if stalled {
             Err("The input stopped sending audio".into())
         } else {
-            finish_capture(state, &a, to)
+            finish_capture(state, &mut a, to)
         };
         return Some(match res {
             Ok(msg) => CaptureState {
@@ -523,6 +560,8 @@ fn start_capture(
         phase,
         heard_at_start,
         dub: None,
+        got: Default::default(),
+        read_to: 0,
     });
     Ok(CaptureState {
         pad: Some(pad),
@@ -539,7 +578,10 @@ fn input_latency_frames(state: &AppState) -> u64 {
             .input_stats
             .latency_nanos
             .load(std::sync::atomic::Ordering::Relaxed);
-    (ns as f64 * state.sample_rate as f64 / 1e9) as u64
+    let rec = state.rec_source.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    let fx = state.strip_fx_latency[rec.min(subsuelo_engine::INPUT_STRIPS - 1)]
+        .load(std::sync::atomic::Ordering::Relaxed);
+    (ns as f64 * state.sample_rate as f64 / 1e9) as u64 + fx
 }
 
 /// Overdub onto a playing loop pad: wait for its next pass, record one pass, mix it in.
@@ -574,8 +616,11 @@ fn start_overdub(state: &AppState, pad: u8) -> Result<CaptureState, String> {
         state.sample_rate,
         p.pitch,
     )?;
-    if dub.pass as usize > state.input_ring.capacity() - state.sample_rate as usize {
-        return Err("this loop is longer than Subsuelo can record in one go".into());
+    if dub.pass as f32 > capture::MAX_SECONDS * state.sample_rate {
+        return Err(format!(
+            "this loop is longer than a recording can be ({} s)",
+            capture::MAX_SECONDS
+        ));
     }
     let latency = input_latency_frames(state);
     let heard_at_start = state
@@ -595,6 +640,8 @@ fn start_overdub(state: &AppState, pad: u8) -> Result<CaptureState, String> {
         phase: "waiting",
         heard_at_start,
         dub: Some((dub, sample, latency)),
+        got: Default::default(),
+        read_to: 0,
     });
     Ok(CaptureState {
         pad: Some(pad),
@@ -1357,6 +1404,9 @@ struct StripConfig {
     drive: f32,
     delay: f32,
     reverb: f32,
+    /// Level to the master (missing in older settings: as is).
+    #[serde(default = "unity")]
+    out: f32,
     // Vocal chain (missing in settings saved before it: off).
     #[serde(default)]
     gate: f32,
@@ -1372,6 +1422,57 @@ struct StripConfig {
     comp: f32,
     #[serde(default)]
     deess: f32,
+    // Voice effects (missing in settings saved before them: off).
+    #[serde(default)]
+    tune: f32,
+    #[serde(default)]
+    key: u8,
+    #[serde(default)]
+    scale: u8,
+    #[serde(default)]
+    harmony: u8,
+    #[serde(default = "default_chord")]
+    chord: u8,
+    #[serde(default = "default_harmony_level")]
+    harmony_level: f32,
+    #[serde(default)]
+    vocoder: f32,
+    #[serde(default)]
+    carrier: u8,
+}
+
+fn unity() -> f32 {
+    1.0
+}
+
+fn default_chord() -> u8 {
+    subsuelo_engine::voicefx::VoiceParams::default().chord
+}
+
+fn default_harmony_level() -> f32 {
+    subsuelo_engine::voicefx::VoiceParams::default().harmony_level
+}
+
+fn strip_voice(c: &StripConfig) -> subsuelo_engine::voicefx::VoiceParams {
+    let fin = |v: f32, d: f32| if v.is_finite() { v } else { d };
+    subsuelo_engine::voicefx::VoiceParams {
+        tune: fin(c.tune, 0.0).clamp(0.0, 1.0),
+        key: c.key % 12,
+        scale: c
+            .scale
+            .min(subsuelo_engine::voicefx::SCALES.len() as u8 - 1),
+        harmony: if c.harmony <= subsuelo_engine::voicefx::HARMONY_INTERVALS {
+            c.harmony
+        } else {
+            0
+        },
+        chord: c
+            .chord
+            .min(subsuelo_engine::voicefx::CHORDS.len() as u8 - 1),
+        harmony_level: fin(c.harmony_level, 0.7).clamp(0.0, 1.0),
+        vocoder: fin(c.vocoder, 0.0).clamp(0.0, 1.0),
+        carrier: c.carrier.min(1),
+    }
 }
 
 fn strip_vocal(c: &StripConfig) -> subsuelo_engine::vocal::VocalParams {
@@ -1409,12 +1510,25 @@ async fn set_input_strip(
         left: c.left,
         right: c.right,
         gain: c.gain.clamp(0.0, 4.0),
+        out: if c.out.is_finite() {
+            c.out.clamp(0.0, 2.0)
+        } else {
+            1.0
+        },
         monitor: c.monitor,
         drive: c.drive.clamp(0.0, 1.0),
         delay: c.delay.clamp(0.0, 1.0),
         reverb: c.reverb.clamp(0.0, 1.0),
         vocal: strip_vocal(&c),
+        voice: strip_voice(&c),
     };
+    // A tuned voice comes out later than it went in: REC from this strip makes up for it.
+    let fx_latency = if c.on && engine_strip.voice.tune > 0.0 {
+        subsuelo_engine::voicefx::latency_frames(state.sample_rate)
+    } else {
+        0
+    };
+    state.strip_fx_latency[strip as usize].store(fx_latency, std::sync::atomic::Ordering::Relaxed);
     send(&state, Command::SetInputStrip(strip, engine_strip))?;
     // `open: false` (restoring settings at launch): don't open the input just for this.
     if !c.on || open == Some(false) {
@@ -1439,6 +1553,10 @@ async fn set_input_strip(
 /// Which input strip REC records.
 #[tauri::command]
 fn set_rec_source(state: State<'_, AppState>, strip: u8) -> Result<(), String> {
+    state.rec_source.store(
+        strip.min(subsuelo_engine::INPUT_STRIPS as u8 - 1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     send(&state, Command::SetRecSource(strip))
 }
 
@@ -1969,6 +2087,8 @@ fn main() {
         input_stats,
         capture: Mutex::new(None),
         history: Mutex::new(History::default()),
+        rec_source: Default::default(),
+        strip_fx_latency: Default::default(),
     };
 
     tauri::Builder::default()
@@ -2254,6 +2374,8 @@ mod tests {
             input_stats: Arc::new(audio::InputStats::default()),
             capture: Mutex::new(None),
             history: Mutex::new(History::default()),
+            rec_source: Default::default(),
+            strip_fx_latency: Default::default(),
         };
         (state, engine, handle.input, handle.notices)
     }
@@ -2436,6 +2558,59 @@ mod tests {
             "about a second: {}",
             pad.seconds
         );
+    }
+
+    /// Run `frames` of audio, moving the capture along every block like the status thread.
+    fn run_ticking(
+        state: &AppState,
+        engine: &mut Engine,
+        input: &mut rtrb::Producer<[f32; subsuelo_engine::INPUT_CHANNELS]>,
+        frames: usize,
+    ) -> Option<CaptureState> {
+        let mut last = None;
+        for _ in 0..frames / 256 {
+            run(engine, input, 256);
+            state
+                .input_stats
+                .heard
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(cs) = capture_tick(state) {
+                last = Some(cs);
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn recordings_can_be_longer_than_the_ring_up_to_two_minutes() {
+        let (state, mut engine, mut input) = test_state_with_input();
+        run(&mut engine, &mut input, 4096);
+        // 45 s while stopped: longer than the 30 s ring, and every frame is there in order.
+        start_capture(&state, capture::Kind::Rec, 40, 2).unwrap();
+        run_ticking(&state, &mut engine, &mut input, 45 * 48_000);
+        capture_stop_inner(&state);
+        let cs = run_until_captured(&state, &mut engine, &mut input);
+        assert_eq!(cs.phase, "done", "{:?}", cs.message);
+        let s = state.samples.lock().unwrap()[40].clone().unwrap();
+        assert!(
+            (s.len() as f32 / 48_000.0 - 45.0).abs() < 0.1,
+            "{}",
+            s.len()
+        );
+        let l = s.channel(0);
+        // The left channel counts frames (f32 gets coarse as numbers grow: allow rounding).
+        let span = ((l[l.len() - 1] - l[0]) as f64 * 1e7).round() as i64;
+        assert!(
+            (span - l.len() as i64 + 1).abs() < 64,
+            "no frames missing: {span}"
+        );
+
+        // Left running, it stops by itself at 120 s.
+        start_capture(&state, capture::Kind::Rec, 41, 2).unwrap();
+        let cs = run_ticking(&state, &mut engine, &mut input, 125 * 48_000).unwrap();
+        assert_eq!(cs.phase, "done", "{:?}", cs.message);
+        let s = state.samples.lock().unwrap()[41].clone().unwrap();
+        assert_eq!(s.len(), 120 * 48_000);
     }
 
     #[test]
@@ -2757,6 +2932,7 @@ mod tests {
             r#"{"on":true,"left":0,"right":1,"gain":1,"monitor":true,"drive":0,"delay":0,"reverb":0}"#,
         )
         .unwrap();
+        assert_eq!(old.out, 1.0, "older settings: full level to the master");
         assert_eq!(
             strip_vocal(&old),
             subsuelo_engine::vocal::VocalParams::default()
@@ -2769,6 +2945,36 @@ mod tests {
         };
         let v = strip_vocal(&wild);
         assert_eq!((v.gate, v.tone.low, v.tone.filter), (1.0, -24.0, 0.5));
+        // Voice effects: off in old settings, and out-of-range values kept in range.
+        assert_eq!(
+            strip_voice(&old),
+            subsuelo_engine::voicefx::VoiceParams::default()
+        );
+        let wild = StripConfig {
+            tune: 3.0,
+            key: 14,
+            scale: 99,
+            harmony: 9,
+            chord: 99,
+            harmony_level: f32::NAN,
+            vocoder: -1.0,
+            carrier: 7,
+            ..old
+        };
+        let v = strip_voice(&wild);
+        assert_eq!(
+            (
+                v.tune,
+                v.key,
+                v.harmony,
+                v.harmony_level,
+                v.vocoder,
+                v.carrier
+            ),
+            (1.0, 2, 0, 0.7, 0.0, 1)
+        );
+        assert_eq!(v.scale as usize, subsuelo_engine::voicefx::SCALES.len() - 1);
+        assert_eq!(v.chord as usize, subsuelo_engine::voicefx::CHORDS.len() - 1);
     }
 
     #[test]

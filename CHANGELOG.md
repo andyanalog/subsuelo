@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0 (December 2026)
+**New**
+- Voice effects on every input strip (**Effects**, next to **Voice**):
+  - **Tune**: snaps your voice to the notes of a key and scale (chromatic, major, minor, pentatonics, dorian). Low settings glide gently; all the way up is the hard, robotic sound.
+  - **Harmony**: extra voices made from your own voice, so they keep its character. **Notes you play** sings whatever the synth is playing: a MIDI keyboard, the on-screen keys or `synth` lines in your code (turn the synth's Level down to hear only your voice). **Intervals** adds a third, fifth, octaves or a choir that follow you, fitted to the key.
+  - **Vocoder**: your voice makes the synth talk (it works with the synth's Level down), or a buzz at your own pitch for a robot voice with no keys needed.
+  - Presets: A Million Voices (tuned, with harmonies from the notes you play), Hard tune, Choir, Robot.
+  - Tuned and harmony voices come out about 30 ms after your voice; REC makes up for it on a tuned voice.
+- **Out** knob on every input strip: how much of it reaches the master (and the delay/reverb sends), up to +6 dB. The meter, the input stem and REC stay as they were.
+- Recordings up to 2 minutes: REC while stopped runs until you stop it or 120 s, and REC/RESAMPLE while playing can take 16 or 32 bars (up to 120 s at the tempo). SKIP BACK still reaches back 30 s.
+
+**Changed**
+- Lower monitoring latency for inputs: the input now opens with the same small buffer as the output, and input that piles up (when an input opens, after a hiccup, or from two devices' clocks drifting apart) is trimmed back to about one block instead of staying in the way (it could reach a third of a second).
+
+**Fixed**
+- The Mac's microphone (and any audio input) recorded silence in the downloaded app: macOS never asked for microphone access because the app was missing the permission it needs to ask. Now the first time you turn on an input or press REC, macOS asks.
+- An input whose sample rate differs from the output's (often the built-in microphone at 48 kHz with headphones at 44.1 kHz) is now converted on the way in, instead of refusing to open.
+- An input strip saved as a stereo pair now falls back to the first channel on a mono input like the built-in microphone.
+- The Inputs panel says so when an input opens but no sound comes in, and where to allow the microphone.
+
 ## 0.3.0 (December 2026)
 **New**
 - 32 steps: each pad can have 16 steps (one bar, repeating) or 32 (two bars). The sequencer's 16 | 32 switch shows both bars; going to 32 copies bar 1 into bar 2. In code, a 32-character `.steps("…")` is two bars.

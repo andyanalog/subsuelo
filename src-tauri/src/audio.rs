@@ -69,6 +69,8 @@ pub struct InputInfo {
     pub device: String,
     pub channels: u16,
     pub sample_rate: u32,
+    /// The device's own rate, when it differs and is converted on the way in.
+    pub device_rate: u32,
 }
 
 /// Measured by the input callback, read by capture: time from the converter to our callback.
@@ -212,10 +214,16 @@ pub fn start() -> (AudioInfo, mpsc::Sender<Request>) {
                         {
                             std::thread::sleep(Duration::from_millis(5));
                         }
+                        // Small input buffers like the output's: less to wait for when monitoring.
+                        let buffer = match config.buffer_size {
+                            BufferSize::Fixed(n) => n,
+                            BufferSize::Default => PREFERRED_BUFFER,
+                        };
                         let result = open_input(
                             &host,
                             name.as_deref(),
                             sample_rate,
+                            buffer,
                             &input_slot,
                             &input_stats,
                         );
@@ -314,6 +322,7 @@ fn open_input(
     host: &cpal::Host,
     name: Option<&str>,
     sample_rate: u32,
+    buffer: u32,
     slot: &InputSlot,
     stats: &Arc<InputStats>,
 ) -> Result<(cpal::Stream, InputInfo), String> {
@@ -328,60 +337,104 @@ fn open_input(
             .ok_or_else(|| format!("{n} is not connected"))?,
     };
     let dname = device_name(&device);
-    let supported = device
+    let configs: Vec<_> = device
         .supported_input_configs()
         .map_err(|e| format!("{dname}: {e}"))?
         .filter(|c| c.sample_format() == SampleFormat::F32)
-        .find_map(|c| c.try_with_sample_rate(sample_rate))
-        .ok_or_else(|| format!("{dname} can't record at {:.1} kHz (the output's rate). Set both to the same rate in Audio MIDI Setup.", sample_rate as f32 / 1000.0))?;
-    let config: StreamConfig = supported.into();
-    let channels = config.channels as usize;
-    let mut holder = InputHolder {
-        queue: None,
-        slot: slot.clone(),
-    };
-    let cb_slot = slot.clone();
-    let cb_stats = stats.clone();
-    let stream = device
-        .build_input_stream(
-            config,
-            move |data: &[f32], info: &cpal::InputCallbackInfo| {
-                if holder.queue.is_none() {
-                    if let Ok(mut s) = cb_slot.try_lock() {
-                        holder.queue = s.take();
-                    }
-                }
-                let Some(q) = holder.queue.as_mut() else {
-                    return;
-                };
-                let ts = info.timestamp();
-                let latency = ts.callback.duration_since(ts.capture);
-                cb_stats
-                    .latency_nanos
-                    .store(latency.as_nanos() as u64, Ordering::Relaxed);
-                cb_stats.callbacks.fetch_add(1, Ordering::Relaxed);
-                let mut loud = false;
-                for frame in data.chunks(channels.max(1)) {
-                    let mut f = [0.0f32; subsuelo_engine::INPUT_CHANNELS];
-                    for (c, x) in frame
+        .collect();
+    // The engine's rate if the device has it; else its own default rate, converted on the way in
+    // (a MacBook's built-in microphone often runs at 48 kHz while headphones run at 44.1).
+    let supported = match configs
+        .iter()
+        .find_map(|c| (*c).try_with_sample_rate(sample_rate))
+    {
+        Some(c) => c,
+        None => {
+            let rate = device
+                .default_input_config()
+                .map(|c| c.sample_rate())
+                .ok()
+                .filter(|r| {
+                    configs
                         .iter()
-                        .take(subsuelo_engine::INPUT_CHANNELS)
-                        .enumerate()
-                    {
-                        f[c] = *x;
-                        loud |= *x != 0.0;
+                        .any(|c| (*c).try_with_sample_rate(*r).is_some())
+                })
+                .or_else(|| configs.first().map(|c| c.max_sample_rate()))
+                .ok_or_else(|| format!("{dname} has no 32-bit float input"))?;
+            configs
+                .iter()
+                .find_map(|c| (*c).try_with_sample_rate(rate))
+                .ok_or_else(|| format!("{dname} has no 32-bit float input"))?
+        }
+    };
+    let device_rate = supported.sample_rate();
+    let range = *supported.buffer_size();
+    let mut config: StreamConfig = supported.into();
+    if let SupportedBufferSize::Range { min, max } = range {
+        config.buffer_size = BufferSize::Fixed(buffer.clamp(min, max));
+    }
+    let channels = config.channels as usize;
+    let build = |config: StreamConfig| {
+        let mut holder = InputHolder {
+            queue: None,
+            slot: slot.clone(),
+        };
+        let cb_slot = slot.clone();
+        let cb_stats = stats.clone();
+        let mut conv = RateConverter::new(device_rate, sample_rate);
+        let stream = device
+            .build_input_stream(
+                config,
+                move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                    if holder.queue.is_none() {
+                        if let Ok(mut s) = cb_slot.try_lock() {
+                            holder.queue = s.take();
+                        }
                     }
-                    // Full queue: the engine isn't running; drop rather than block.
-                    let _ = q.push(f);
-                }
-                if loud {
-                    cb_stats.heard.fetch_add(1, Ordering::Relaxed);
-                }
-            },
-            |err: cpal::Error| eprintln!("audio input error: {err}"),
-            None,
-        )
-        .map_err(|e| format!("can't open {dname}: {e}"))?;
+                    let Some(q) = holder.queue.as_mut() else {
+                        return;
+                    };
+                    let ts = info.timestamp();
+                    let latency = ts.callback.duration_since(ts.capture);
+                    cb_stats
+                        .latency_nanos
+                        .store(latency.as_nanos() as u64, Ordering::Relaxed);
+                    cb_stats.callbacks.fetch_add(1, Ordering::Relaxed);
+                    let mut loud = false;
+                    for frame in data.chunks(channels.max(1)) {
+                        let mut f = [0.0f32; subsuelo_engine::INPUT_CHANNELS];
+                        for (c, x) in frame
+                            .iter()
+                            .take(subsuelo_engine::INPUT_CHANNELS)
+                            .enumerate()
+                        {
+                            f[c] = *x;
+                            loud |= *x != 0.0;
+                        }
+                        // Full queue: the engine isn't running; drop rather than block.
+                        conv.push(f, |out| {
+                            let _ = q.push(out);
+                        });
+                    }
+                    if loud {
+                        cb_stats.heard.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                |err: cpal::Error| eprintln!("audio input error: {err}"),
+                None,
+            )
+            .map_err(|e| format!("can't open {dname}: {e}"))?;
+        Ok::<_, String>(stream)
+    };
+    let stream = match build(config) {
+        Ok(s) => s,
+        Err(e) if config.buffer_size != BufferSize::Default => {
+            eprintln!("audio input: fixed buffer refused ({e}), using the driver default");
+            config.buffer_size = BufferSize::Default;
+            build(config)?
+        }
+        Err(e) => return Err(e),
+    };
     stream
         .play()
         .map_err(|e| format!("can't start {dname}: {e}"))?;
@@ -391,8 +444,64 @@ fn open_input(
             device: dname,
             channels: channels as u16,
             sample_rate,
+            device_rate,
         },
     ))
+}
+
+type InFrame = [f32; subsuelo_engine::INPUT_CHANNELS];
+
+/// Converts input frames from the device's rate to the engine's, in the callback (no allocation).
+/// Cubic (Catmull-Rom) interpolation: clean enough for voices and instruments.
+/// At equal rates it passes frames straight through.
+struct RateConverter {
+    /// Input frames per output frame.
+    step: f64,
+    /// Where the next output falls between `hist[1]` and `hist[2]` (0..1).
+    pos: f64,
+    hist: [InFrame; 4],
+    primed: usize,
+}
+
+impl RateConverter {
+    fn new(from: u32, to: u32) -> Self {
+        Self {
+            step: from as f64 / to.max(1) as f64,
+            pos: 0.0,
+            hist: [[0.0; subsuelo_engine::INPUT_CHANNELS]; 4],
+            primed: 0,
+        }
+    }
+
+    fn push(&mut self, f: InFrame, mut out: impl FnMut(InFrame)) {
+        if self.step == 1.0 {
+            out(f);
+            return;
+        }
+        self.hist.rotate_left(1);
+        self.hist[3] = f;
+        if self.primed < 3 {
+            self.primed += 1;
+            return;
+        }
+        while self.pos < 1.0 {
+            let t = self.pos as f32;
+            let [a, b, c, d] = &self.hist;
+            let mut o = [0.0; subsuelo_engine::INPUT_CHANNELS];
+            for ch in 0..o.len() {
+                let (p0, p1, p2, p3) = (a[ch], b[ch], c[ch], d[ch]);
+                o[ch] = p1
+                    + 0.5
+                        * t
+                        * (p2 - p0
+                            + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                                + t * (3.0 * (p1 - p2) + p3 - p0)));
+            }
+            out(o);
+            self.pos += self.step;
+        }
+        self.pos -= 1.0;
+    }
 }
 
 fn buffer_label(config: &StreamConfig) -> String {
@@ -597,5 +706,53 @@ mod tests {
         assert!(slot.lock().unwrap().is_none());
         drop(callback);
         assert!(slot.lock().unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    fn run(from: u32, to: u32, secs: f64) -> Vec<f32> {
+        let mut c = RateConverter::new(from, to);
+        let mut out = Vec::new();
+        for i in 0..(from as f64 * secs) as usize {
+            let x = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / from as f64).sin() as f32;
+            let mut f = [0.0; subsuelo_engine::INPUT_CHANNELS];
+            f[0] = x;
+            c.push(f, |o| out.push(o[0]));
+        }
+        out
+    }
+
+    #[test]
+    fn equal_rates_pass_through() {
+        let mut c = RateConverter::new(48_000, 48_000);
+        let mut n = 0;
+        for _ in 0..100 {
+            c.push([0.5; subsuelo_engine::INPUT_CHANNELS], |o| {
+                assert_eq!(o[0], 0.5);
+                n += 1;
+            });
+        }
+        assert_eq!(n, 100);
+    }
+
+    #[test]
+    fn a_48k_mic_into_a_44k_engine_keeps_length_and_pitch() {
+        let out = run(48_000, 44_100, 1.0);
+        assert!((out.len() as i64 - 44_100).abs() <= 3, "{}", out.len());
+        // No overshoot, and still 440 cycles a second.
+        assert!(out.iter().all(|y| y.abs() < 1.02));
+        let crossings = out.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((crossings as i64 - 440).abs() <= 1, "{crossings}");
+    }
+
+    #[test]
+    fn a_44k_mic_into_a_48k_engine() {
+        let out = run(44_100, 48_000, 1.0);
+        assert!((out.len() as i64 - 48_000).abs() <= 3, "{}", out.len());
+        let crossings = out.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((crossings as i64 - 440).abs() <= 1, "{crossings}");
     }
 }

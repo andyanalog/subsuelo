@@ -57,6 +57,12 @@ pub struct Plan {
 /// How far back SKIP BACK reaches when the transport is stopped.
 pub const SKIP_SECONDS: f32 = 10.0;
 
+/// The longest recording (seconds). Captures are copied out of the engine's ring as they go,
+/// so this isn't limited by how much the ring holds.
+pub const MAX_SECONDS: f32 = 120.0;
+/// Bar choices go up to this.
+pub const MAX_BARS: u32 = 32;
+
 /// Decide what to record. `now`: newest frame the engine produced. `oldest`: oldest frame the
 /// ring still holds. `latency`: frames between a sound being produced and it arriving back at
 /// the input (only used for REC, so the take lines up with the beat the player heard).
@@ -69,7 +75,7 @@ pub fn plan(
     sr: f32,
     latency: u64,
 ) -> Result<Plan, String> {
-    let bars = bars.clamp(1, 16) as f64;
+    let bars = bars.clamp(1, MAX_BARS) as f64;
     let span = bars * grid.bar_frames;
     let since_start = now as f64 - grid.song_start;
     match kind {
@@ -116,10 +122,10 @@ pub fn plan(
                     k += 1.0;
                 }
                 let downbeat = grid.song_start + k * grid.bar_frames;
-                if span > (subsuelo_engine::RING_SECONDS as f64 - 1.0) * sr as f64 {
+                if span > MAX_SECONDS as f64 * sr as f64 {
                     return Err(format!(
-                        "{} bars at this tempo is longer than Subsuelo can record in one go",
-                        bars
+                        "{} bars at this tempo is longer than a recording can be ({} s)",
+                        bars, MAX_SECONDS
                     ));
                 }
                 let from = downbeat.round() as u64 + lat;
@@ -296,8 +302,16 @@ mod tests {
 
     #[test]
     fn refuses_what_the_ring_cant_hold() {
-        // 16 bars at 120 BPM = 32 s > 30 s ring.
-        assert!(plan(Kind::Resample, playing(0.0), 10, 0, 16, SR, 0).is_err());
+        // REC and RESAMPLE: up to 120 s. 32 bars at 120 BPM (64 s) is fine…
+        let p = plan(Kind::Resample, playing(0.0), 10, 0, 32, SR, 0).unwrap();
+        assert_eq!(p.to.unwrap() - p.from, 32 * BAR as u64);
+        // … at 60 BPM it's 128 s: too long.
+        let slow = Grid {
+            bar_frames: 2.0 * BAR,
+            ..playing(0.0)
+        };
+        assert!(plan(Kind::Rec, slow, 10, 0, 32, SR, 0).is_err());
+        // SKIP BACK only reaches as far back as the ring (30 s).
         let now = (20.0 * BAR) as u64;
         assert!(plan(Kind::Skip, playing(0.0), now, now - 1_440_000, 16, SR, 0).is_err());
     }
