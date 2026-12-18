@@ -10,7 +10,9 @@ Native Rust audio engine, Svelte interface in a Tauri window. Open source (GPL-3
 2. Open Subsuelo. The first time, macOS stops it, because the app isn't signed with an Apple Developer ID yet. Go to **System Settings → Privacy & Security**, scroll down to the message about Subsuelo and click **Open Anyway**, then **Open**. You only do this once per version.
 3. Press **Play**, hit the pads (keys `1–4`, `Q–R`, `A–F`, `Z–V`), and open the **Code** view to start live coding. The first time you record, macOS asks for microphone access.
 
-## What it does (0.2)
+Projects, Export, the Synth and Inputs panels, Settings, colors and Help are in the **☰** menu at the top right.
+
+## What it does (0.3)
 - **Pads**: 4 banks × 16 pads of samples (drop audio files, or record them). One shot, gate or loop, reverse, pitch, trim and crop. Per pad: level, pan, drive, delay and reverb sends, a filter, a 3-band EQ and sidechain ducking.
 - **Sequencing**: a step sequencer on every pad, 16 steps (one bar) or 32 (two bars), with a velocity per step, plus code patterns (below) that switch on the bar line. Swing, metronome, step recording. MIDI controllers play pads with velocity.
 - **Synth**: 16-voice synth with presets; play it from a MIDI keyboard (channel 5), the on-screen keyboard or code.
@@ -42,8 +44,8 @@ _$: "A1*8"                                  ← _ mutes a line
 ## With Ableton
 - **Tempo**: press **Link** in Subsuelo and turn Link on in Live (Start Stop Sync shares play/stop). Or use MIDI clock either way.
 - **Notes**: Subsuelo's virtual MIDI port sends every hit (banks A–D on channels 1–4, notes 36–51 like a Drum Rack). Record them on MIDI tracks.
-- **Audio as separate tracks**: Settings → Output **Stems** with BlackHole 16ch (or a multi-output interface) as the output, and BlackHole as Live's input. Outputs: 1–2 master, 3–10 banks A–D, 11–14 delay/reverb returns, 15–16 synth, 17–18 input (needs 18+ channels).
-- **Or offline**: File → Export renders N bars to stem WAVs, a .mid and the samples, faster than real time.
+- **Audio as separate tracks**: ☰ → **Settings** → Output **Stems** with BlackHole 16ch (or a multi-output interface) as the output, and BlackHole as Live's input. Outputs: 1–2 master, 3–10 banks A–D, 11–14 delay/reverb returns, 15–16 synth, 17–18 input (needs 18+ channels).
+- **Or offline**: ☰ → **Export…** renders N bars to stem WAVs, a .mid and the samples, faster than real time.
 
 ## Known limitations
 - macOS only for now, signed ad hoc: fine on your own Mac; other Macs will warn until it's signed and notarized.
@@ -65,23 +67,30 @@ With Ableton Link (needs CMake once: `brew install cmake`):
 ```sh
 npm run app:link
 ```
+Then press **Link** in the transport bar. In Live, turn Link on (and Start Stop Sync, to share play/stop) in Preferences → Link, Tempo & MIDI.
 
 ### Build the app (.app and .dmg)
 ```sh
 npm run dist:link    # with Ableton Link (or `npm run dist` without it)
 ```
 The app is at `target/release/bundle/macos/Subsuelo.app` and the disk image at `target/release/bundle/dmg/`. It's signed ad hoc (fine for your own Mac; sharing it with others needs an Apple Developer ID and notarization). Building the .dmg may ask to let Terminal control Finder: that's the step that lays out the disk image window. The built app asks for microphone access itself the first time you press REC.
-Then press **Link** in the transport bar. In Live, turn Link on (and Start Stop Sync, to share play/stop) in Preferences → Link, Tempo & MIDI.
+
 
 Other commands:
 ```sh
 npm run test:engine  # engine unit tests + the "audio callback never allocates" test
-npm run bench        # worst-case load: 64 voices with every effect, filter/EQ, synth and a vocal chain
-npm run tauri build  # release build (.app / .dmg) in target/release/bundle
+npm run bench        # worst-case load: 64 voices with every effect, filter/EQ, pan, synth and a vocal chain
 ```
 
+### Releasing a version
+Bump `version` in `package.json`, `src-tauri/tauri.conf.json` and `Cargo.toml`, add a `## x.y.z` section to `CHANGELOG.md`, commit, then push a tag:
+```sh
+git tag vx.y.z && git push origin vx.y.z
+```
+GitHub Actions builds the universal `.dmg` and publishes it on the Releases page (the release notes come from that CHANGELOG section); the Download link above then serves it. Every push also runs the checks (formatting, lint, tests, the stress test).
+
 ## Keys
-`1–4`, `Q–R`, `A–F`, `Z–V` play the 16 pads of the current bank · `Shift` + key mutes · `Space` play/stop · `Cmd+Enter` runs the code · `Cmd+.` hushes patterns · `Cmd+Z` / `Shift+Cmd+Z` undo/redo (outside the editor) · `Cmd+S` / `Cmd+O` / `Cmd+N` save/open/new project · `Esc` stops sounds, disarms or cancels a capture (or leaves the editor) · `?` help.
+`1–4`, `Q–R`, `A–F`, `Z–V` play the 16 pads of the current bank · `Shift` + key mutes · `Shift`+click a step fills or clears them all · `↑`/`↓` on a lit step changes its velocity · `Space` play/stop · `Cmd+Enter` runs the code · `Cmd+.` hushes patterns · `Cmd+Z` / `Shift+Cmd+Z` undo/redo (outside the editor) · `Cmd+S` / `Cmd+O` / `Cmd+N` save/open/new project · `Esc` stops sounds, disarms or cancels a capture (or leaves the editor) · `?` help.
 
 ## Recording
 REC records from your audio input, RESAMPLE from the master output, SKIP BACK grabs what just played, OVERDUB records one pass from your input over a playing loop pad. Arm one, then press a pad. While playing, REC and RESAMPLE start on the next downbeat and record 1, 2, 4 or 8 bars as a loop; when stopped they record until you press the pad again. The first REC asks for microphone access: when running with `npm run app`, macOS asks on behalf of your terminal app (allow it in System Settings → Privacy & Security → Microphone). The built app asks for itself.
