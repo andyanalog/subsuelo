@@ -1,5 +1,5 @@
 <script>
-  import { dbFmt, filterFmt } from './lib/format.js';
+  import { dbFmt, filterFmt, panFmt } from './lib/format.js';
   import { onMount } from 'svelte';
   import Knob from './lib/Knob.svelte';
   import Steps from './lib/Steps.svelte';
@@ -42,7 +42,7 @@
 
   let pads = $state(Array.from({ length: 64 }, (_, i) => ({
     id: BANKS[Math.floor(i / 16)] + ((i % 16) + 1), name: '', category: 'rec', mode: 'oneshot',
-    level: 0.9, pitch: 0, drive: 0, delay: 0, reverb: 0, filter: 0.5, low: 0, mid: 0, high: 0, duck: 0, muted: false, reverse: false, steps: 0,
+    level: 0.9, pitch: 0, drive: 0, delay: 0, reverb: 0, filter: 0.5, low: 0, mid: 0, high: 0, duck: 0, pan: 0, muted: false, reverse: false, steps: 0, step_len: 16, step_vel: [],
   })));
   let audio = $state(null);
   let memory = $state(0);
@@ -120,7 +120,8 @@
   const pct = (v) => `${Math.round(v * 100)}%`;
   const fxText = $derived([['drive', cur.drive], ['delay', cur.delay], ['reverb', cur.reverb]].filter(([, v]) => v > 0.01).map(([n, v]) => `${n} ${pct(v)}`).join(', '));
   const position = $derived(status.playing ? `Bar ${Math.floor(status.position) + 1}.${Math.floor((status.position % 1) * 4) + 1}` : 'Stopped');
-  const currentStep = $derived(status.playing ? Math.floor((status.position % 1) * 16) : -1);
+    // The 16th playing now, counted over two bars (0..31): 16-step pads use it modulo 16.
+  const currentStep = $derived(status.playing ? Math.floor((((status.position % 2) + 2) % 2) * 16) : -1);
 
       $effect(() => store.set('code', code));
   let codeTimer = 0;
@@ -173,7 +174,7 @@
   async function loadSession() {
     const s = await engine.session();
     if (!s) return;
-            pads = s.pads.map((p) => ({ filter: 0.5, low: 0, mid: 0, high: 0, duck: 0, ...p }));
+                pads = s.pads.map((p) => ({ filter: 0.5, low: 0, mid: 0, high: 0, duck: 0, pan: 0, step_len: 16, step_vel: [], ...p }));
     audio = s.audio;
         memory = s.sample_memory_mb;
         if (s.bank_mb) bankMb = s.bank_mb;
@@ -200,7 +201,7 @@
     if (!learning && armed) { armed = null; engine.midiLearn(null); }
   });
 
-      const PARAM_NAMES = { pitch: 'Pitch', level: 'Level', drive: 'Drive', delay: 'Delay', reverb: 'Reverb', filter: 'Filter', low: 'Low', mid: 'Mid', high: 'High', duck: 'Duck', crush: 'Crush', feedback: 'Feedback', volume: 'Volume' };
+      const PARAM_NAMES = { pitch: 'Pitch', level: 'Level', drive: 'Drive', delay: 'Delay', reverb: 'Reverb', filter: 'Filter', low: 'Low', mid: 'Mid', high: 'High', duck: 'Duck', pan: 'Pan', crush: 'Crush', feedback: 'Feedback', volume: 'Volume' };
   function describe(t) {
     if (t.kind === 'pad') return `${pads[t.pad]?.id} ${PARAM_NAMES[t.param] ?? t.param}`;
         if (t.kind === 'master') return `Master ${PARAM_NAMES[t.param] ?? t.param}`;
@@ -269,7 +270,7 @@
         // Latest code from the window that has the editor; used when it docks back here.
         if (!showCode) code = text;
       }),
-            engine.onSteps(({ pad, steps }) => (pads[pad].steps = steps)),
+                        engine.onSteps(({ pad, steps, step_len, step_vel }) => Object.assign(pads[pad], { steps, step_len, step_vel })),
             engine.onSessionChanged((v) => (version = v)),
       engine.onCapture((c) => {
         if (c.phase === 'done' || c.phase === 'failed' || c.phase === 'idle') {
@@ -496,9 +497,12 @@
     cur.mode = m;
     engine.setMode(idx, m);
   }
-  function setSteps(bits) {
-    pads[idx].steps = bits;
-    engine.setSteps(idx, bits);
+    function setSteps(bits, _label, extra = {}) {
+    const p = pads[idx];
+    p.steps = bits >>> 0;
+    if (extra.len) p.step_len = extra.len;
+    if (extra.vel) p.step_vel = extra.vel;
+    engine.setSteps(idx, p.steps, extra.len, extra.vel);
   }
   function togglePlay() {
     if (status.playing) engine.stop();
@@ -714,7 +718,8 @@
       </div>
       <div class="knobs">
         <Knob label="Pitch" min={-12} max={12} step={1} def={0} origin={0} bind:value={pads[idx].pitch} fmt={(v) => `${v > 0 ? '+' : ''}${v} st`} onchange={(v) => engine.setPad(idx, 'pitch', v)} {...lk({ kind: 'pad', pad: idx, param: 'pitch' })} />
-        <Knob label="Level" def={0.9} bind:value={pads[idx].level} onchange={(v) => engine.setPad(idx, 'level', v)} {...lk({ kind: 'pad', pad: idx, param: 'level' })} />
+                <Knob label="Level" def={0.9} bind:value={pads[idx].level} onchange={(v) => engine.setPad(idx, 'level', v)} {...lk({ kind: 'pad', pad: idx, param: 'level' })} />
+        <Knob label="Pan" min={-1} max={1} def={0} origin={0} bind:value={pads[idx].pan} fmt={panFmt} onchange={(v) => engine.setPad(idx, 'pan', v)} {...lk({ kind: 'pad', pad: idx, param: 'pan' })} />
         <Knob label="Drive" def={0} color="var(--c-kick)" bind:value={pads[idx].drive} fmt={(v) => (v < 0.01 ? 'Off' : pct(v))} onchange={(v) => engine.setPad(idx, 'drive', v)} {...lk({ kind: 'pad', pad: idx, param: 'drive' })} />
         <Knob label="Delay" def={0} color="var(--c-hat)" bind:value={pads[idx].delay} onchange={(v) => engine.setPad(idx, 'delay', v)} {...lk({ kind: 'pad', pad: idx, param: 'delay' })} />
                 <Knob label="Reverb" def={0} color="var(--c-mel)" bind:value={pads[idx].reverb} onchange={(v) => engine.setPad(idx, 'reverb', v)} {...lk({ kind: 'pad', pad: idx, param: 'reverb' })} />
@@ -767,8 +772,8 @@
           </button>
         {/each}
       </div>
-      <div class="lab steps-lab">Steps for {cur.id}<span class="hint"> · drag to paint · Shift+click fills or clears all</span></div>
-      <Steps steps={cur.steps} current={currentStep} color="var(--c-{cur.category})" onchange={setSteps} />
+            <div class="lab steps-lab">Steps for {cur.id}<span class="hint"> · drag to paint · Shift+click fills or clears all · 32 = two bars · Velocity: drag up and down</span></div>
+      <Steps steps={cur.steps} len={cur.step_len} vel={cur.step_vel} current={currentStep} color="var(--c-{cur.category})" onchange={setSteps} />
     </div>
     </section>
   {/if}

@@ -20,7 +20,7 @@ pub mod vocal;
 
 use std::sync::Arc;
 
-pub use command::{Command, InputStrip, MasterParam, PadMode, PadParam};
+pub use command::{Command, InputStrip, MasterParam, PadMode, PadParam, Steps, MAX_STEPS};
 pub use pattern::{PatEvent, Program, Sound};
 pub use ring::CaptureRing;
 pub use sample::Sample;
@@ -61,6 +61,8 @@ pub struct Pad {
     pub tone: tone::ToneParams,
     /// Sidechain: hits duck everything else by this much (0 = off).
     pub duck: f32,
+    /// Stereo position, -1..1.
+    pub pan: f32,
     tone_fx: tone::Tone,
 }
 
@@ -81,6 +83,7 @@ impl Default for Pad {
             tone: tone::ToneParams::default(),
             tone_fx: tone::Tone::default(),
             duck: 0.0,
+            pan: 0.0,
         }
     }
 }
@@ -100,6 +103,8 @@ struct Voice {
     age: u64,
     /// This voice's filter and EQ (its own state; settings follow the pad).
     tone: tone::Tone,
+    /// How hard it was hit, 0..1.
+    vel: f32,
 }
 
 /// Things the audio thread is done with. They are freed on the control thread, never on the audio thread.
@@ -115,7 +120,7 @@ pub enum Notice {
     /// A pattern token played (key = `(line << 16) | column` in the code).
     Hit { key: u32 },
     /// Step recording changed a pad's steps.
-    Steps { pad: u8, steps: u16 },
+    Steps { pad: u8, steps: Steps },
     /// A looping pad started a new pass at this engine frame (overdubs line up with it).
     LoopWrap { pad: u8, frame: u64 },
 }
@@ -137,6 +142,14 @@ impl MidiOut {
 }
 
 /// MIDI note for a pad: banks A–D on channels 1–4, pads 1–16 on notes 36–51 (Drum Rack layout).
+/// Gains for a stereo position, -1..1: smooth (equal power) between the sides, both 1 at
+/// the centre so an unpanned pad is exactly as loud as before, one side silent at the ends.
+pub fn pan_gains(pan: f32) -> (f32, f32) {
+    let t = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+    let k = std::f32::consts::SQRT_2;
+    ((t.cos() * k).min(1.0), (t.sin() * k).min(1.0))
+}
+
 pub fn pad_to_midi(pad: usize) -> (u8, u8) {
     ((pad / 16) as u8, 36 + (pad % 16) as u8)
 }
@@ -197,7 +210,7 @@ pub const RING_SECONDS: f32 = 30.0;
 /// Input frames allowed to queue before old ones are dropped (about 0.3 s at 48 kHz).
 const INPUT_BACKLOG: usize = 16_384;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Scheduled {
     /// Frame inside the block.
     frame: u32,
@@ -208,6 +221,22 @@ struct Scheduled {
     /// SYNTH_NOTE: the note and how many frames it lasts.
     note: u8,
     hold: u32,
+    /// Velocity of the hit, 0..1 (step velocity, or a `:0.4` in the code).
+    vel: f32,
+}
+
+impl Default for Scheduled {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            what: 0,
+            chance: 1.0,
+            key: 0,
+            note: 0,
+            hold: 0,
+            vel: 1.0,
+        }
+    }
 }
 
 const SYNTH_NOTE: u8 = 253;
@@ -284,7 +313,7 @@ pub struct Engine {
     notes_on: u64,
     midi_notes: bool,
     midi_clock: bool,
-    steps: [u16; PADS],
+    steps: [Steps; PADS],
     program: Option<Box<Program>>,
     pending: Option<Box<Program>>,
     sched: Vec<Scheduled>,
@@ -373,7 +402,7 @@ impl Engine {
                 done_until: 0.0,
                 midi_start_pending: false,
             },
-            steps: [0; PADS],
+            steps: [Steps::default(); PADS],
             program: None,
             pending: None,
             sched: vec![Scheduled::default(); MAX_EVENTS_PER_BLOCK],
@@ -428,7 +457,7 @@ impl Engine {
         &self.pads[index]
     }
 
-    pub fn steps(&self, pad: usize) -> u16 {
+    pub fn steps(&self, pad: usize) -> Steps {
         self.steps[pad]
     }
 
@@ -447,7 +476,10 @@ impl Engine {
     /// and by the command queue while running.
     pub fn apply(&mut self, cmd: Command) {
         match cmd {
-            Command::PadDown(p) => self.pad_down(p as usize),
+            Command::PadDown(p) => self.pad_down(p as usize, 1.0),
+            Command::PadHit { pad, velocity } => {
+                self.pad_down(pad as usize, velocity.clamp(0.0, 1.0))
+            }
             Command::PadUp(p) => self.pad_up(p as usize),
             Command::SetPad(p, param, v) => self.set_pad(p as usize, param, v),
             Command::SetMode(p, mode) => {
@@ -513,9 +545,9 @@ impl Engine {
             }
             Command::SetSwing(v) => self.transport.swing = v.clamp(0.0, 1.0),
             Command::SetMetronome(on) => self.transport.metronome = on,
-            Command::SetSteps(p, bits) => {
+            Command::SetSteps(p, steps) => {
                 if let Some(s) = self.steps.get_mut(p as usize) {
-                    *s = bits;
+                    *s = steps.normalized();
                 }
             }
             Command::SetProgram(program) => {
@@ -724,6 +756,7 @@ impl Engine {
                 }
             }
             PadParam::Duck => pad.duck = v.clamp(0.0, 1.0),
+            PadParam::Pan => pad.pan = v.clamp(-1.0, 1.0),
             PadParam::Filter | PadParam::Low | PadParam::Mid | PadParam::High => {}
         }
     }
@@ -774,23 +807,24 @@ impl Engine {
             return;
         }
         if !self.transport.playing {
-            self.pad_down(index);
+            self.pad_down(index, 1.0);
             return;
         }
         let step_len = self.bar_frames() / 16.0;
         let k = (self.transport.pos / step_len).round();
-        let step = (k as i64).rem_euclid(16) as u32;
-        self.steps[index] |= 1 << step;
+        let step = self.steps[index].index(k as i64);
+        self.steps[index].set(step, Steps::FULL);
         let _ = self.notices.push(Notice::Steps {
             pad: index as u8,
             steps: self.steps[index],
         });
         if k * step_len < self.transport.pos {
-            self.pad_down(index);
+            self.pad_down(index, 1.0);
         }
     }
 
-    fn pad_down(&mut self, index: usize) {
+    /// Start pad `index` with velocity `vel` (0..1).
+    fn pad_down(&mut self, index: usize, vel: f32) {
         let Some(pad) = self.pads.get(index) else {
             return;
         };
@@ -849,7 +883,9 @@ impl Engine {
                 self.note_off(index);
             }
             let (ch, note) = pad_to_midi(index);
-            let velocity = (self.pads[index].level * 127.0).round().clamp(1.0, 127.0) as u8;
+            let velocity = (self.pads[index].level * vel * 127.0)
+                .round()
+                .clamp(1.0, 127.0) as u8;
             self.send_midi(&[0x90 | ch, note, velocity]);
             self.notes_on |= 1u64 << index;
         }
@@ -865,6 +901,7 @@ impl Engine {
             env: 0.0,
             age: self.age,
             tone: self.pads[index].tone_fx.fresh(),
+            vel,
         };
     }
 
@@ -999,12 +1036,14 @@ impl Engine {
                     });
                 }
                 for pad in 0..PADS {
-                    if self.steps[pad] & (1 << s) != 0 {
+                    // 32-step pads play their second bar on odd bars.
+                    let st = self.steps[pad];
+                    let idx = st.index(bar * 16 + s as i64);
+                    if st.on(idx) {
                         self.push_event(Scheduled {
                             frame,
                             what: pad as u8,
-                            chance: 1.0,
-                            key: 0,
+                            vel: st.velocity(idx),
                             ..Default::default()
                         });
                     }
@@ -1029,6 +1068,7 @@ impl Engine {
                                 key: e.key,
                                 note,
                                 hold,
+                                vel: e.vel,
                             };
                             self.sched_len += 1;
                         }
@@ -1072,7 +1112,8 @@ impl Engine {
                 if e.chance < 1.0 && self.rng.next_f32() * 0.5 + 0.5 >= e.chance {
                     return;
                 }
-                self.synth.note_for(e.note, CODE_VELOCITY, e.hold);
+                let velocity = (CODE_VELOCITY as f32 * e.vel).round().clamp(1.0, 127.0) as u8;
+                self.synth.note_for(e.note, velocity, e.hold);
                 if e.key != 0 {
                     let _ = self.notices.push(Notice::Hit { key: e.key });
                 }
@@ -1086,7 +1127,7 @@ impl Engine {
                 if self.pads[p].muted || self.pads[p].sample.is_none() {
                     return;
                 }
-                self.pad_down(p);
+                self.pad_down(p, e.vel);
                 if e.key != 0 {
                     let _ = self.notices.push(Notice::Hit { key: e.key });
                 }
@@ -1271,6 +1312,8 @@ impl Engine {
             let drive = Drive::new(pad.drive);
             let gain = pad.level * drive_trim(pad.drive);
             let (ds, rs) = (pad.delay_send, pad.reverb_send);
+            let (pan_l, pan_r) = pan_gains(pad.pan);
+            let gain = gain * v.vel;
             // Pads that duck aren't ducked themselves.
             let ducked = ducking && pad.duck == 0.0;
             // This pad's bank stem (left channel offset; right follows MAX_BLOCK later).
@@ -1296,7 +1339,7 @@ impl Engine {
                 let xr = src_r[i0] + (src_r[i1] - src_r[i0]) * frac;
                 let (xl, xr) = v.tone.process(xl, xr);
                 let g = gain * v.env * if ducked { duck_buf[i] } else { 1.0 };
-                let (yl, yr) = (drive.process(xl) * g, drive.process(xr) * g);
+                let (yl, yr) = (drive.process(xl) * g * pan_l, drive.process(xr) * g * pan_r);
                 dry_l[i] += yl;
                 dry_r[i] += yr;
                 if *stems_on {
@@ -1593,7 +1636,7 @@ mod tests {
     #[test]
     fn steps_play_on_the_beat() {
         let (mut e, _h) = kit_engine();
-        e.apply(Command::SetSteps(0, 0b0001_0001_0001_0001)); // steps 1, 5, 9, 13
+        e.apply(Command::SetSteps(0, Steps::bar(0b0001_0001_0001_0001))); // steps 1, 5, 9, 13
         e.apply(Command::Play);
         run_frames(&mut e, 1, 1);
         assert_eq!(e.triggers(), 1, "step 1 fires on the very first frame");
@@ -1606,7 +1649,7 @@ mod tests {
     #[test]
     fn step_lands_on_the_exact_frame() {
         let (mut e, _h) = kit_engine();
-        e.apply(Command::SetSteps(0, 1 << 4)); // beat 2 = frame 24000
+        e.apply(Command::SetSteps(0, Steps::bar(1 << 4))); // beat 2 = frame 24000
         e.apply(Command::SetMaster(MasterParam::Volume, 1.0));
         e.apply(Command::Play);
         run_frames(&mut e, 23_936, 128); // up to 64 frames before the beat
@@ -1652,7 +1695,7 @@ mod tests {
     #[test]
     fn swing_delays_odd_steps() {
         let (mut e, _h) = kit_engine();
-        e.apply(Command::SetSteps(0, 1 << 1)); // step 2 at frame 6000
+        e.apply(Command::SetSteps(0, Steps::bar(1 << 1))); // step 2 at frame 6000
         e.apply(Command::SetSwing(1.0)); // + 0.66 of a step = 3960 frames
         e.apply(Command::Play);
         run_frames(&mut e, 6000 + 3959, 1);
@@ -1667,18 +1710,18 @@ mod tests {
         e.apply(Command::Play);
         run_frames(&mut e, 6000 * 3 + 1000, 128); // just after step 4
         e.apply(Command::RecordHit(2));
-        assert_eq!(e.steps(2), 1 << 3);
+        assert_eq!(e.steps(2), Steps::bar(1 << 3));
         assert_eq!(
             h.notices.pop().unwrap(),
             Notice::Steps {
                 pad: 2,
-                steps: 1 << 3
+                steps: Steps::bar(1 << 3)
             }
         );
         assert_eq!(e.triggers(), 1, "late hit plays immediately");
         run_frames(&mut e, 6000 * 2 - 2000, 128); // just before step 6
         e.apply(Command::RecordHit(2));
-        assert_eq!(e.steps(2), (1 << 3) | (1 << 5));
+        assert_eq!(e.steps(2), Steps::bar((1 << 3) | (1 << 5)));
         assert_eq!(e.triggers(), 1, "early hit waits for the sequencer");
         run_frames(&mut e, 3000, 128);
         assert_eq!(e.triggers(), 2);
@@ -1687,7 +1730,7 @@ mod tests {
     #[test]
     fn stop_silences_and_rewinds() {
         let (mut e, h) = kit_engine();
-        e.apply(Command::SetSteps(0, 0xFFFF));
+        e.apply(Command::SetSteps(0, Steps::bar(0xFFFF)));
         e.apply(Command::Play);
         run_frames(&mut e, BAR / 3, 128);
         assert!(h.status.playing() && h.status.position() > 0.3);
@@ -1815,7 +1858,7 @@ mod tests {
     #[test]
     fn follow_starts_on_the_downbeat_at_the_link_tempo() {
         let (mut e, h) = kit_engine();
-        e.apply(Command::SetSteps(0, 0b0001_0001_0001_0001));
+        e.apply(Command::SetSteps(0, Steps::bar(0b0001_0001_0001_0001)));
         follow_frames(&mut e, 1, 1, 100.0, 0.0);
         assert!(h.status.playing());
         assert_eq!(h.status.bpm(), 100.0);
@@ -1828,7 +1871,7 @@ mod tests {
     #[test]
     fn follow_waits_for_a_quantized_start() {
         let (mut e, _h) = kit_engine();
-        e.apply(Command::SetSteps(0, 1));
+        e.apply(Command::SetSteps(0, Steps::bar(1)));
         // Link starts half a beat from now (12000 frames at 120 BPM).
         let beat = follow_frames(&mut e, 11_904, 128, 120.0, -0.5);
         assert_eq!(e.triggers(), 0, "silent during the count-in");
@@ -1850,8 +1893,8 @@ mod tests {
     #[test]
     fn follow_joins_mid_bar() {
         let (mut e, h) = kit_engine();
-        e.apply(Command::SetSteps(0, 1)); // step 1 only
-        e.apply(Command::SetSteps(1, 1 << 8)); // step 9 = beat 2.0
+        e.apply(Command::SetSteps(0, Steps::bar(1))); // step 1 only
+        e.apply(Command::SetSteps(1, Steps::bar(1 << 8))); // step 9 = beat 2.0
         follow_frames(&mut e, 128, 128, 120.0, 2.0);
         assert_eq!(
             e.triggers(),
@@ -1864,8 +1907,8 @@ mod tests {
     #[test]
     fn drift_correction_never_fires_a_step_twice() {
         let (mut e, _h) = kit_engine();
-        e.apply(Command::SetSteps(0, 0xFFFF)); // all 16 steps
-                                               // Link runs 0.3% slow against our clock and wobbles: the engine keeps easing back.
+        e.apply(Command::SetSteps(0, Steps::bar(0xFFFF))); // all 16 steps
+                                                           // Link runs 0.3% slow against our clock and wobbles: the engine keeps easing back.
         let mut out = vec![0.0; 256];
         let mut beat = 0.0;
         for k in 0..((BAR * 4) / 128) {
@@ -1886,7 +1929,7 @@ mod tests {
     #[test]
     fn follow_jumps_and_stops() {
         let (mut e, h) = kit_engine();
-        e.apply(Command::SetSteps(0, 1));
+        e.apply(Command::SetSteps(0, Steps::bar(1)));
         follow_frames(&mut e, 1280, 128, 120.0, 0.0);
         assert_eq!(e.triggers(), 1);
         // Someone moved the session two bars on: jump, and the next downbeat plays once.
@@ -1927,7 +1970,7 @@ mod tests {
     #[test]
     fn master_ring_holds_the_output_by_frame_without_the_click() {
         let (mut e, h) = kit_engine();
-        e.apply(Command::SetSteps(0, 1 << 4)); // a kick on beat 2 = frame 24000
+        e.apply(Command::SetSteps(0, Steps::bar(1 << 4))); // a kick on beat 2 = frame 24000
         e.apply(Command::SetMetronome(true));
         e.apply(Command::SetMaster(MasterParam::Volume, 1.0));
         e.apply(Command::Play);
@@ -2357,5 +2400,136 @@ mod tests {
             (out[300 * 2] - steady).abs() < 1e-4,
             "A2 ducks now, so it isn't ducked"
         );
+    }
+
+    #[test]
+    fn pan_is_smooth_and_unity_at_the_centre() {
+        let close =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+        assert!(
+            close(pan_gains(0.0), (1.0, 1.0)),
+            "centre: as loud as before"
+        );
+        assert!(close(pan_gains(-1.0), (1.0, 0.0)) && close(pan_gains(1.0), (0.0, 1.0)));
+        let (l, r) = pan_gains(0.5);
+        assert!(
+            r == 1.0 && l > 0.5 && l < 0.6,
+            "half right: left eased down ({l})"
+        );
+        assert_eq!(pan_gains(7.0), pan_gains(1.0), "kept in range");
+    }
+
+    #[test]
+    fn a_panned_pad_moves_across_the_stereo_field() {
+        let (mut e, _h) = Engine::new(SR);
+        e.apply(Command::SetSample(
+            0,
+            Some(Arc::new(Sample::mono("s", SR, vec![0.5; 4000]))),
+        ));
+        let at = |e: &mut Engine, pan: f32| {
+            e.apply(Command::SetPad(0, PadParam::Pan, pan));
+            e.apply(Command::PadDown(0));
+            let out = render(e, 2000);
+            (out[1500 * 2], out[1500 * 2 + 1])
+        };
+        let (cl, cr) = at(&mut e, 0.0);
+        assert!(cl > 0.1 && (cl - cr).abs() < 1e-6, "centre: equal");
+        let (l, r) = at(&mut e, -1.0);
+        assert!(
+            (l - cl).abs() < 1e-6 && r == 0.0,
+            "hard left: right silent, left unchanged"
+        );
+        let (l, r) = at(&mut e, 0.5);
+        assert!((r - cr).abs() < 1e-6 && l < cl * 0.6, "half right");
+    }
+
+    #[test]
+    fn a_32_step_pad_plays_its_second_bar_on_odd_bars() {
+        let (mut e, _h) = kit_engine();
+        // Only step 21 (bar 2, beat 2).
+        e.apply(Command::SetSteps(
+            0,
+            Steps {
+                bits: 1 << 20,
+                len: 32,
+                ..Steps::default()
+            },
+        ));
+        e.apply(Command::Play);
+        let mut per_bar = Vec::new();
+        for _ in 0..4 {
+            let before = e.triggers();
+            run_frames(&mut e, BAR, 256);
+            per_bar.push(e.triggers() - before);
+        }
+        assert_eq!(per_bar, vec![0, 1, 0, 1]);
+        // The same bits with 16 steps: step 21 doesn't exist, so nothing plays.
+        e.apply(Command::SetSteps(
+            0,
+            Steps {
+                bits: 1 << 20,
+                len: 16,
+                ..Steps::default()
+            },
+        ));
+        assert_eq!(e.steps(0).bits, 0, "steps past the length are cleared");
+    }
+
+    #[test]
+    fn step_velocity_and_hit_velocity_set_the_loudness() {
+        let peak_of = |out: &[f32]| out.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+        // Step velocity: step 1 full, step 9 at level 5 (half).
+        let (mut e, _h) = kit_engine();
+        let mut st = Steps::bar(1 | 1 << 8);
+        st.vel[8] = 5;
+        e.apply(Command::SetSteps(0, st));
+        e.apply(Command::Play);
+        let out = render(&mut e, BAR);
+        let full = peak_of(&out[..2 * 1500]);
+        let half = peak_of(&out[2 * (BAR / 2)..2 * (BAR / 2 + 1500)]);
+        assert!(
+            (half / full - 0.5).abs() < 0.01,
+            "level 5 = half: {half} vs {full}"
+        );
+        // MIDI-style hit velocity.
+        let (mut e, _h) = kit_engine();
+        e.apply(Command::PadDown(0));
+        let full = peak_of(&render(&mut e, 1500));
+        render(&mut e, 4000);
+        e.apply(Command::PadHit {
+            pad: 0,
+            velocity: 0.25,
+        });
+        let soft = peak_of(&render(&mut e, 1500));
+        assert!(
+            (soft / full - 0.25).abs() < 0.01,
+            "velocity 0.25: {soft} vs {full}"
+        );
+        // Velocity in code.
+        let (mut e, _h) = kit_engine();
+        e.apply(Command::SetProgram(Some(Box::new(
+            pattern::compile("$: \"A1 A1:0.4\"").unwrap(),
+        ))));
+        e.apply(Command::Play);
+        let out = render(&mut e, BAR);
+        let full = peak_of(&out[..2 * 1500]);
+        let soft = peak_of(&out[2 * (BAR / 2)..2 * (BAR / 2 + 1500)]);
+        assert!((soft / full - 0.4).abs() < 0.01, "A1:0.4: {soft} vs {full}");
+    }
+
+    #[test]
+    fn step_recording_on_a_32_step_pad_lands_in_the_right_bar() {
+        let (mut e, _h) = kit_engine();
+        e.apply(Command::SetSteps(
+            2,
+            Steps {
+                len: 32,
+                ..Steps::default()
+            },
+        ));
+        e.apply(Command::Play);
+        run_frames(&mut e, BAR + BAR / 4, 128); // bar 2, beat 2
+        e.apply(Command::RecordHit(2));
+        assert_eq!(e.steps(2).bits, 1 << 20, "step 21 of 32");
     }
 }

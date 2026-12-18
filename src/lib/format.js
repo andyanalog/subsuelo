@@ -10,3 +10,6 @@ export function filterFmt(v) {
 
 /** EQ gain: "0 dB", "+3.0 dB", "Kill" at the bottom. */
 export const dbFmt = (v) => (Math.abs(v) < 0.05 ? '0 dB' : v <= -23.9 ? 'Kill' : `${v > 0 ? '+' : ''}${(Math.round(v * 2) / 2).toFixed(1)} dB`);
+
+/** Pan: "C" at the centre, "L50" / "R100" to the sides. */
+export const panFmt = (v) => (Math.abs(v) < 0.005 ? 'C' : `${v < 0 ? 'L' : 'R'}${Math.round(Math.abs(v) * 100)}`);

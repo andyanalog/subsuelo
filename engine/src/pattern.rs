@@ -11,6 +11,7 @@
 //! _$: "..."                 muted line
 //! $: synth "c3 e3 <g3 a3>"  synth notes (c4 = MIDI 60; sharps c#4, flats eb4; or numbers 0–127)
 //! $: synth "[c4,e4,g4] ~"   a chord; each note lasts its slot
+//! $: "A1 A1:0.4"            :velocity (0..1) for a hit, synth notes too ("c3:0.5")
 //! ```
 //! Bare lines without `$:` are accepted as patterns too. `//` starts a comment.
 //! Session lines (`bpm(...)`, `master....`, `A1.steps(...)`) are skipped here.
@@ -30,6 +31,8 @@ pub struct PatEvent {
     /// Position in the bar, 0..1.
     pub offset: f32,
     pub sound: Sound,
+    /// Velocity, 0..1 (1 unless the token says `:0.4`).
+    pub vel: f32,
     /// Probability 0..1 that the hit plays (from `?`).
     pub chance: f32,
     /// Where the token is in the source: `(line << 16) | column`, for highlighting.
@@ -64,8 +67,8 @@ pub const MAX_PERIOD: usize = 64;
 
 #[derive(Debug, Clone)]
 enum Kind {
-    Pad { pad: u8, key: u32 },
-    Note { note: u8, key: u32 },
+    Pad { pad: u8, key: u32, vel: f32 },
+    Note { note: u8, key: u32, vel: f32 },
     Rest,
     Stack(Vec<Vec<Node>>),
     Alt(Vec<Node>),
@@ -246,18 +249,36 @@ impl Parser<'_> {
                 }
             } else {
                 let col = (self.base + tok.col) as u32;
-                let name_len = t.find(['*', '?']).unwrap_or(t.len());
-                let (name, suffix) = t.split_at(name_len);
+                let name_len = t.find(['*', '?', ':']).unwrap_or(t.len());
+                let (name, rest) = t.split_at(name_len);
+                // `:0.4` velocity, before any `*n` / `?`.
+                let (vel, suffix) = match rest.strip_prefix(':') {
+                    Some(v) => {
+                        let n = v.find(['*', '?']).unwrap_or(v.len());
+                        let vel = v[..n]
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|x| (0.0..=1.0).contains(x))
+                            .ok_or_else(|| {
+                                format!("velocity in \"{t}\" must be 0..1, like A1:0.5")
+                            })?;
+                        (vel, &v[n..])
+                    }
+                    None => (1.0, rest),
+                };
                 let key = (self.line << 16) | col.min(0xFFFF);
                 let kind = if name == "~" {
+                    if vel != 1.0 {
+                        return Err(format!("a rest has no velocity: \"{t}\""));
+                    }
                     Kind::Rest
                 } else if self.notes {
                     let note = note_from_name(name)
                         .ok_or_else(|| format!("unknown note \"{t}\" (try c4, f#3, eb2)"))?;
-                    Kind::Note { note, key }
+                    Kind::Note { note, key, vel }
                 } else {
                     let pad = pad_from_id(name).ok_or_else(|| format!("unknown \"{t}\""))?;
-                    Kind::Pad { pad, key }
+                    Kind::Pad { pad, key, vel }
                 };
                 let mut node = Node {
                     kind,
@@ -314,18 +335,20 @@ fn eval_node(node: &Node, cyc: usize, t: f32, d: f32, chance: f32, out: &mut Vec
         let c = cyc * r + j;
         let (tt, dd) = (t + j as f32 * d / r as f32, d / r as f32);
         match &node.kind {
-            Kind::Pad { pad, key } => out.push(PatEvent {
+            Kind::Pad { pad, key, vel } => out.push(PatEvent {
                 offset: tt,
                 sound: Sound::Pad(*pad),
+                vel: *vel,
                 chance,
                 key: *key,
             }),
-            Kind::Note { note, key } => out.push(PatEvent {
+            Kind::Note { note, key, vel } => out.push(PatEvent {
                 offset: tt,
                 sound: Sound::Note {
                     note: *note,
                     len: dd,
                 },
+                vel: *vel,
                 chance,
                 key: *key,
             }),
@@ -653,5 +676,25 @@ mod tests {
         let p = compile("// nothing\n\n").unwrap();
         assert_eq!(p.lines, 0);
         assert!(p.bars[0].is_empty());
+    }
+
+    #[test]
+    fn velocity_suffix_for_pads_and_notes() {
+        let p = compile("$: \"A1 A1:0.4*2 [A2:0.25? A3]\"").unwrap();
+        let v: Vec<f32> = p.bars[0].iter().map(|e| e.vel).collect();
+        assert_eq!(v, vec![1.0, 0.4, 0.4, 0.25, 1.0]);
+        assert_eq!(p.bars[0][3].chance, 0.5, "? still works after a velocity");
+        let n = compile("$: synth \"c3:0.5 [e3,g3:0.2]\"").unwrap();
+        assert_eq!(
+            n.bars[0].iter().map(|e| e.vel).collect::<Vec<_>>(),
+            vec![0.5, 1.0, 0.2]
+        );
+        for bad in ["$: \"A1:2\"", "$: \"A1:x\"", "$: \"~:0.5\"", "$: \"A1:\""] {
+            assert!(compile(bad).is_err(), "{bad} should be an error");
+        }
+        assert!(compile("$: \"A1:-0.1\"")
+            .unwrap_err()
+            .message
+            .contains("0..1"));
     }
 }

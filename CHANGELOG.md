@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 (December 2026)
+**New**
+- 32 steps: each pad can have 16 steps (one bar, repeating) or 32 (two bars). The sequencer's 16 | 32 switch shows both bars; going to 32 copies bar 1 into bar 2. In code, a 32-character `.steps("…")` is two bars.
+- Velocity per step: lit steps show how hard they hit; turn on **Velocity** and drag up and down on the steps (↑/↓ keys too). In code, `x` is a full hit and `1`–`9` a softer one (10–90%): `A1.steps("x...5...x..3x...")`.
+- MIDI velocity: hitting a pad harder on a MIDI controller plays it louder (and the MIDI out note carries it).
+- Velocity in patterns: `$: "A1 A1:0.4 [A2 A2:0.6]"`, and for synth notes `$: synth "c3:0.5 e3"`.
+- Pan per pad: the **Pan** knob (`A1.pan(-0.5)` in code), smooth from left to right and exactly as loud as before at the centre; MIDI-learnable, saved, in stems and export.
+
+**Changed**
+- In `.steps("…")`, a `1` now means a soft hit (10%) instead of a full one; `x` is the full hit as before. Projects saved by Subsuelo only ever used `x` and `.`, so they play the same.
+
+**Fixed**
+- Opening a saved project and then changing pads could leave a second copy of the `// session` lines in the code view, so the code and the pads drifted apart. The code view now always keeps exactly one session block at the top: session lines found anywhere else are folded into it (your comments, commented-out lines and patterns stay as written). A `//session` header written without the space counts too.
+- The Ableton Link timing test no longer fails on busy machines.
+
 ## 0.2.0 (December 2026)
 Connects Subsuelo to the rest of a setup and gives it its own sounds.
 

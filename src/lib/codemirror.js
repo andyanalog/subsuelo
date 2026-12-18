@@ -20,9 +20,12 @@ export function commentAt(s) {
   return -1;
 }
 
+/** The block's header: "// session" (any spacing, so "//session" too) or "// session · …". */
+const HEADER_LINE = /^\/\/\s*session\s*(?:·.*)?$/i;
+
 export const isSessionLine = (s) => {
   const t = s.trim();
-  return t === HEADER || t.startsWith('// session ·') || (!t.startsWith('//') && SESSION.test(t));
+  return HEADER_LINE.test(t) || (!t.startsWith('//') && SESSION.test(t));
 };
 
 /** Length of the session block at the top (statements, header, blank lines). Same rule as Rust. */
@@ -62,8 +65,11 @@ export function lineTokens(text, ctx) {
         out.push([from, to, 'cm-str']);
         // Step cursor: the current step of a .steps("…") string.
         const before = code.slice(0, from);
-        if (ctx.step >= 0 && /\.\s*steps\s*\(\s*$/.test(before) && target >= 0 && ctx.playing(target) && ctx.step < m[1].length - 2) {
-          out.push([from + 1 + ctx.step, from + 2 + ctx.step, `cm-now cat-${ctx.category(target) || 'rec'}`]);
+                // ctx.step counts 16ths over two bars (0..31); a one-bar string repeats every bar.
+        const n = m[1].length - 2;
+        const at = n > 16 ? ctx.step % 32 : ctx.step % 16;
+        if (ctx.step >= 0 && /\.\s*steps\s*\(\s*$/.test(before) && target >= 0 && ctx.playing(target) && at < n) {
+          out.push([from + 1 + at, from + 2 + at, `cm-now cat-${ctx.category(target) || 'rec'}`]);
         }
       } else if (m[2]) out.push([from, to, 'cm-num']);
       else if (m[3]) out.push([from, to, 'cm-fn']);
@@ -237,14 +243,33 @@ export function setText(view, text) {
   view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text }, annotations: Transaction.addToHistory.of(false) });
 }
 
-/** Replace the session block at the top with `block`, outside the undo history. */
+/**
+ * The code with `block` as its only session block: at the top, and session lines anywhere
+ * else removed (they'd be applied too and fight the pads). Comments, commented-out session
+ * lines, patterns and the rest stay as written.
+ */
+export function withSessionBlock(text, block) {
+  const top = blockLen(text);
+  const kept = text
+    .slice(top)
+    .split(/(?<=\n)/)
+    .filter((line) => !isSessionLine(line) || !line.trim());
+  // Removing lines can leave runs of blank lines: keep at most one blank line in a row.
+  const rest = kept.join('').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
+  return block + (rest ? '\n\n' : '\n') + rest;
+}
+
+/** Put `block` in as the code's only session block, outside the undo history. Only the
+ *  part that differs is replaced, so the cursor stays where it was. */
 export function setSessionBlock(view, block) {
   const text = view.state.doc.toString();
-  const len = blockLen(text);
-  const rest = text.slice(len);
-  const insert = block + (rest ? '\n\n' : '\n');
-  if (text.slice(0, len) === insert) return;
-  view.dispatch({ changes: { from: 0, to: len, insert }, annotations: Transaction.addToHistory.of(false) });
+  const next = withSessionBlock(text, block);
+  if (next === text) return;
+  let a = 0;
+  while (a < text.length && a < next.length && text[a] === next[a]) a++;
+  let b = 0;
+  while (b < text.length - a && b < next.length - a && text[text.length - 1 - b] === next[next.length - 1 - b]) b++;
+  view.dispatch({ changes: { from: a, to: text.length - b, insert: next.slice(a, next.length - b) }, annotations: Transaction.addToHistory.of(false) });
 }
 
 export function createEditor(parent, { doc, ctx, onchange, onrun, onhush }) {

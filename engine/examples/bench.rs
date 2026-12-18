@@ -38,6 +38,11 @@ fn main() {
         engine.apply(Command::SetPad(p as u8, PadParam::Low, -6.0));
         engine.apply(Command::SetPad(p as u8, PadParam::Mid, 3.0));
         engine.apply(Command::SetPad(p as u8, PadParam::High, 4.0));
+        engine.apply(Command::SetPad(
+            p as u8,
+            PadParam::Pan,
+            (p as f32 / 32.0) - 1.0,
+        ));
         if p % 16 == 0 {
             engine.apply(Command::SetPad(p as u8, PadParam::Duck, 0.6));
         }
@@ -75,7 +80,15 @@ fn main() {
     engine.apply(Command::SetMaster(MasterParam::Crush, 0.3));
     assert_eq!(engine.active_voices(), MAX_VOICES);
     // Sequencer running too: hi-hat 16ths on steps, three pattern lines.
-    engine.apply(Command::SetSteps(4, 0xFFFF));
+    // Every 16th on, two bars long, with varied velocities.
+    engine.apply(Command::SetSteps(
+        4,
+        subsuelo_engine::Steps {
+            bits: u32::MAX,
+            len: 32,
+            vel: std::array::from_fn(|i| (i % 10) as u8 + 1),
+        },
+    ));
     let program = pattern::compile(
         "$: \"A1*4\"\n$: \"[~ A2]*2\"\n$: \"<A10 A11>*8?\"\n$: synth \"[c2,g2,c3,eb3]*16\"",
     )

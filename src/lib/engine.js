@@ -17,7 +17,7 @@ export const setSwing = (swing) => call('set_swing', { swing });
 export const setMetronome = (on) => call('set_metronome', { on });
 export const play = () => call('play');
 export const stop = () => call('stop');
-export const setSteps = (pad, steps) => call('set_steps', { pad, steps });
+export const setSteps = (pad, steps, len, vel) => call('set_steps', { pad, steps, len: len ?? null, vel: vel ?? null });
 /** Compiles on the Rust side. Resolves to { lines, bars } or rejects with "Line N: ...". */
 export const runCode = (code) => call('run_code', { code });
 export const hush = () => call('hush');

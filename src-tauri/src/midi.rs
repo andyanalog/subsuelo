@@ -414,7 +414,11 @@ fn handle_input(sh: &Arc<Shared>, ts_us: u64, msg: &[u8]) {
                             velocity: vel,
                         });
                     } else if let Some(p) = midi_to_pad(ch, note) {
-                        (sh.send)(Command::PadDown(p));
+                        // Hit harder, play louder.
+                        (sh.send)(Command::PadHit {
+                            pad: p,
+                            velocity: vel as f32 / 127.0,
+                        });
                     }
                 }
                 (0x80 | 0x90, Some(&note), Some(_)) => {

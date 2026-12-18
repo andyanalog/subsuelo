@@ -21,12 +21,43 @@ use subsuelo_engine::sample::Sample;
 use subsuelo_engine::session::{self, MasterState, PadState, Session as KitState};
 use subsuelo_engine::CaptureRing;
 use subsuelo_engine::{
-    kit, pattern, Command, Engine, Garbage, MasterParam, Notice, PadMode, PadParam, PADS,
+    kit, pattern, Command, Engine, Garbage, MasterParam, Notice, PadMode, PadParam, Steps, PADS,
 };
 use tauri::{Emitter, Manager, State};
 
 fn half() -> f32 {
     0.5
+}
+
+fn sixteen() -> u8 {
+    16
+}
+
+impl PadInfo {
+    /// The step pattern in the engine's form.
+    fn step_pattern(&self) -> Steps {
+        let mut vel = [Steps::FULL; subsuelo_engine::MAX_STEPS];
+        for (v, &x) in vel.iter_mut().zip(&self.step_vel) {
+            *v = x;
+        }
+        Steps {
+            bits: self.steps,
+            len: self.step_len,
+            vel,
+        }
+        .normalized()
+    }
+
+    fn set_step_pattern(&mut self, st: Steps) {
+        let st = st.normalized();
+        self.steps = st.bits;
+        self.step_len = st.len;
+        self.step_vel = if st.vel.iter().all(|&v| v == Steps::FULL) {
+            Vec::new()
+        } else {
+            st.vel.to_vec()
+        };
+    }
 }
 
 /// What the UI needs to draw a pad.
@@ -55,8 +86,17 @@ pub struct PadInfo {
     pub duck: f32,
     pub muted: bool,
     pub reverse: bool,
-    /// 16 steps as bits (bit 0 = step 1).
-    pub steps: u16,
+    /// Steps as bits (bit 0 = step 1), 16 (one bar) or 32 (two bars) of them.
+    pub steps: u32,
+    /// 16 or 32 (projects from before 32 steps: 16).
+    #[serde(default = "sixteen")]
+    pub step_len: u8,
+    /// Velocity level per step, 1..=10; empty = all full (and in older projects).
+    #[serde(default)]
+    pub step_vel: Vec<u8>,
+    /// Stereo position, -1..1 (older projects: centre).
+    #[serde(default)]
+    pub pan: f32,
     /// Trim points, 0..1 of the sample.
     pub start: f32,
     pub end: f32,
@@ -127,7 +167,9 @@ struct RunResult {
 #[derive(Debug, Clone, Serialize)]
 struct StepsPayload {
     pad: u8,
-    steps: u16,
+    steps: u32,
+    step_len: u8,
+    step_vel: Vec<u8>,
 }
 
 type Commands = Arc<Mutex<rtrb::Producer<Command>>>;
@@ -871,6 +913,7 @@ fn apply_target(
     let (lo, hi) = match target {
         Target::Synth { param } => synth_cfg::range(param)?,
         Target::Pad { param, .. } if param == "pitch" => (-12.0, 12.0),
+        Target::Pad { param, .. } if param == "pan" => (-1.0, 1.0),
         Target::Pad { param, .. } if matches!(param.as_str(), "low" | "mid" | "high") => (
             subsuelo_engine::tone::EQ_MIN_DB,
             subsuelo_engine::tone::EQ_MAX_DB,
@@ -903,6 +946,7 @@ fn apply_target(
                     PadParam::Mid => info.mid = v,
                     PadParam::High => info.high = v,
                     PadParam::Duck => info.duck = v,
+                    PadParam::Pan => info.pan = v,
                     PadParam::Start => info.start = v.min(info.end - 0.001).max(0.0),
                     PadParam::End => info.end = v.max(info.start + 0.001).min(1.0),
                     _ => {}
@@ -1531,11 +1575,37 @@ fn set_link_start_stop(state: State<'_, AppState>, on: bool) -> LinkInfo {
     state.link.info()
 }
 
+/// A pad's steps: bits, and optionally the length (16/32) and velocity levels (1..=10 per
+/// step); left out, they stay as they are.
 #[tauri::command]
-fn set_steps(state: State<'_, AppState>, pad: u8, steps: u16) -> Result<(), String> {
+fn set_steps(
+    state: State<'_, AppState>,
+    pad: u8,
+    steps: u32,
+    len: Option<u8>,
+    vel: Option<Vec<u8>>,
+) -> Result<(), String> {
     let pad = pad_index(pad)?;
-    send(&state, Command::SetSteps(pad, steps))?;
-    with_session(&state.session, |s| s.pads[pad as usize].steps = steps);
+    let mut st = state
+        .session
+        .lock()
+        .map_err(|_| "session lock poisoned")?
+        .pads[pad as usize]
+        .step_pattern();
+    st.bits = steps;
+    if let Some(len) = len {
+        st.len = len;
+    }
+    if let Some(vel) = vel {
+        for (v, x) in st.vel.iter_mut().zip(vel) {
+            *v = x;
+        }
+    }
+    let st = st.normalized();
+    send(&state, Command::SetSteps(pad, st))?;
+    with_session(&state.session, |s| {
+        s.pads[pad as usize].set_step_pattern(st)
+    });
     Ok(())
 }
 
@@ -1582,16 +1652,24 @@ fn session_code(
     code: Option<String>,
 ) -> Result<Option<String>, String> {
     let s = state.session.lock().map_err(|_| "session lock poisoned")?;
-    let current = to_session(&s);
-    let block = session::generate(&current);
+    Ok(session_block_for(&to_session(&s), code.as_deref()))
+}
+
+/// The block to write, or `None` when the code already describes the state in a single
+/// block (then the user's formatting is kept). Stray session lines elsewhere always get a
+/// rewrite, which folds them into the one block at the top.
+fn session_block_for(current: &KitState, code: Option<&str>) -> Option<String> {
+    let block = session::generate(current);
     if let Some(code) = code {
-        if let Ok(Some(described)) = session::apply(&code, &current) {
-            if session::generate(&described) == block {
-                return Ok(None);
+        if !session::has_stray_lines(code) {
+            if let Ok(Some(described)) = session::apply(code, current) {
+                if session::generate(&described) == block {
+                    return None;
+                }
             }
         }
     }
-    Ok(Some(block))
+    Some(block)
 }
 
 fn to_session(info: &SessionInfo) -> KitState {
@@ -1626,7 +1704,8 @@ fn kit_state(pads: &[PadInfo], m: &MasterInfo, bpm: f32, swing: f32) -> KitState
                 mode: PadMode::from_name(&p.mode).unwrap_or(PadMode::OneShot),
                 reverse: p.reverse,
                 muted: p.muted,
-                steps: p.steps,
+                steps: p.step_pattern(),
+                pan: p.pan,
             })
             .collect(),
     }
@@ -1673,6 +1752,7 @@ fn apply_session(state: &AppState, from: &KitState, to: &KitState) -> Result<(),
             ("mid", a.mid, b.mid),
             ("high", a.high, b.high),
             ("duck", a.duck, b.duck),
+            ("pan", a.pan, b.pan),
         ] {
             if x != y {
                 set(
@@ -1704,7 +1784,7 @@ fn apply_session(state: &AppState, from: &KitState, to: &KitState) -> Result<(),
         }
         if a.steps != b.steps {
             send(state, Command::SetSteps(pad, b.steps))?;
-            with_session(&state.session, |s| s.pads[i].steps = b.steps);
+            with_session(&state.session, |s| s.pads[i].set_step_pattern(b.steps));
         }
     }
     Ok(())
@@ -1778,6 +1858,9 @@ fn main() {
             muted: false,
             reverse: false,
             steps: 0,
+            step_len: 16,
+            step_vel: Vec::new(),
+            pan: 0.0,
             start: 0.0,
             end: 1.0,
             seconds: 0.0,
@@ -1954,10 +2037,18 @@ fn main() {
                             }
                             Notice::Steps { pad, steps } => {
                                 with_session(&status_session, |s| {
-                                    s.pads[pad as usize].steps = steps
+                                    s.pads[pad as usize].set_step_pattern(steps)
                                 });
-                                let _ =
-                                    app_handle.emit("engine:steps", StepsPayload { pad, steps });
+                                let st = steps.normalized();
+                                let _ = app_handle.emit(
+                                    "engine:steps",
+                                    StepsPayload {
+                                        pad,
+                                        steps: st.bits,
+                                        step_len: st.len,
+                                        step_vel: st.vel.to_vec(),
+                                    },
+                                );
                             }
                         }
                     }
@@ -2104,6 +2195,9 @@ mod tests {
                 muted: false,
                 reverse: false,
                 steps: 0,
+                step_len: 16,
+                step_vel: Vec::new(),
+                pan: 0.0,
                 start: 0.0,
                 end: 1.0,
                 seconds: 0.0,
@@ -2271,7 +2365,11 @@ mod tests {
             (0..4800).map(|i| (i as f32 * 0.1).sin() * 0.5).collect(),
         );
         put_sample(&state, 0, Some(Arc::new(kick)), "kick").unwrap();
-        send(&state, Command::SetSteps(0, 0b0001_0001_0001_0001)).unwrap();
+        send(
+            &state,
+            Command::SetSteps(0, Steps::bar(0b0001_0001_0001_0001)),
+        )
+        .unwrap();
         run(&mut engine, &mut input, 10_240); // running a while before play
         send(&state, Command::Play).unwrap();
         run(&mut engine, &mut input, 48_128); // half a bar in
@@ -2671,5 +2769,68 @@ mod tests {
         };
         let v = strip_vocal(&wild);
         assert_eq!((v.gate, v.tone.low, v.tone.filter), (1.0, -24.0, 0.5));
+    }
+
+    #[test]
+    fn a_second_session_block_is_never_left_behind() {
+        let (state, _engine) = test_state();
+        let kit = to_session(&state.session.lock().unwrap());
+        let block = session::generate(&kit);
+        // The code already says exactly this, in one block: leave it (keeps the user's formatting).
+        assert_eq!(
+            session_block_for(&kit, Some(&format!("{block}\n\n$: \"A1*4\"\n"))),
+            None
+        );
+        // Same state, but an old copy of the block lower down: rewrite so it gets folded in.
+        let dup = format!("{block}\n\n$: \"A1*4\"\n\n{block}\n");
+        assert_eq!(session_block_for(&kit, Some(&dup)), Some(block.clone()));
+    }
+
+    #[test]
+    fn steps_velocity_and_pan_in_saved_pads() {
+        let (state, _engine) = test_state();
+        let mut p = state.session.lock().unwrap().pads[0].clone();
+        // A pad saved before 32 steps, velocity and pan.
+        let mut old = serde_json::to_value(&p).unwrap();
+        let o = old.as_object_mut().unwrap();
+        for k in ["step_len", "step_vel", "pan"] {
+            o.remove(k);
+        }
+        o.insert("steps".into(), serde_json::json!(0b0001_0001_0001_0001u16));
+        let back: PadInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(back.step_pattern(), Steps::bar(0b0001_0001_0001_0001));
+        assert_eq!(back.pan, 0.0);
+        // Two bars with velocities survive saving and loading.
+        let mut st = Steps {
+            len: 32,
+            ..Steps::default()
+        };
+        st.set(0, 10);
+        st.set(20, 4);
+        p.set_step_pattern(st);
+        let json = serde_json::to_string(&p).unwrap();
+        let again: PadInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(again.step_pattern(), st);
+        // All full: no velocity list stored.
+        p.set_step_pattern(Steps::bar(1));
+        assert!(p.step_vel.is_empty());
+        // Pan over MIDI learn sweeps left to right.
+        let pan = Target::Pad {
+            pad: 0,
+            param: "pan".into(),
+        };
+        let at = |x| {
+            apply_target(
+                &state.commands,
+                &state.session,
+                &state.link,
+                &pan,
+                ControlValue::Cc(x),
+            )
+        };
+        assert_eq!(
+            (at(0.0), at(0.5), at(1.0)),
+            (Some(-1.0), Some(0.0), Some(1.0))
+        );
     }
 }

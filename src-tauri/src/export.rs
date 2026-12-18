@@ -77,6 +77,7 @@ fn render(job: &ExportJob) -> Result<(Vec<Track>, Vec<MidiEvent>), String> {
             (PadParam::Mid, p.mid),
             (PadParam::High, p.high),
             (PadParam::Duck, p.duck),
+            (PadParam::Pan, p.pan),
             (PadParam::Reverse, p.reverse as u8 as f32),
             (PadParam::Mute, p.muted as u8 as f32),
             (PadParam::End, x.end),
@@ -310,7 +311,7 @@ mod tests {
 
     fn job(code: &str) -> ExportJob {
         let mut kit = Session::default();
-        kit.pads[0].steps = 0b0001_0001_0001_0001; // A1 on every beat
+        kit.pads[0].steps = subsuelo_engine::Steps::bar(0b0001_0001_0001_0001); // A1 on every beat
         let mut samples = vec![None; PADS];
         samples[0] = Some(Arc::new(Sample::mono("Kick", 48_000.0, vec![0.5; 2400])));
         samples[17] = Some(Arc::new(Sample::mono("Snare", 48_000.0, vec![0.3; 2400])));

@@ -11,8 +11,8 @@ Native Rust audio engine, Svelte interface in a Tauri window. Open source (GPL-3
 3. Press **Play**, hit the pads (keys `1–4`, `Q–R`, `A–F`, `Z–V`), and open the **Code** view to start live coding. The first time you record, macOS asks for microphone access.
 
 ## What it does (0.2)
-- **Pads**: 4 banks × 16 pads of samples (drop audio files, or record them). One shot, gate or loop, reverse, pitch, trim and crop. Per pad: level, drive, delay and reverb sends, a filter, a 3-band EQ and sidechain ducking.
-- **Sequencing**: a 16-step sequencer on every pad, plus code patterns (below) that switch on the bar line. Swing, metronome, step recording.
+- **Pads**: 4 banks × 16 pads of samples (drop audio files, or record them). One shot, gate or loop, reverse, pitch, trim and crop. Per pad: level, pan, drive, delay and reverb sends, a filter, a 3-band EQ and sidechain ducking.
+- **Sequencing**: a step sequencer on every pad, 16 steps (one bar) or 32 (two bars), with a velocity per step, plus code patterns (below) that switch on the bar line. Swing, metronome, step recording. MIDI controllers play pads with velocity.
 - **Synth**: 16-voice synth with presets; play it from a MIDI keyboard (channel 5), the on-screen keyboard or code.
 - **Live input**: up to 4 input strips with monitoring, sends and a vocal chain (gate, filter/EQ, compressor, de-esser). REC, RESAMPLE, SKIP BACK and OVERDUB capture into pads, bar-exact while playing.
 - **Master**: DJ filter, bit crush, tempo-synced delay, reverb, volume.
@@ -27,11 +27,13 @@ Changes per version: [`CHANGELOG.md`](CHANGELOG.md).
 // session                                  ← mirrors the pads; edit it and run
 bpm(124)
 A1.steps("x...x...x...x...").duck(0.6)      ← kick on the beat, ducks the rest
+A5.steps("x.3.x.3.x.3.x.3.x.3.x.3.x.3.x5x5").pan(-0.4)  ← 32 steps = two bars; 1–9 = softer hits
 A9.filter(0.3).low(-6).high(3)              ← filter and EQ on a pad
 
 $: "~ A2 ~ A2"                              ← each $: line loops one bar
 $: "[~ A5]*4"                               ← [ ] groups, *n repeats, ~ rests
 $: "<A10 A11> A12?"                         ← < > alternates per bar, ? = 50% chance
+$: "A7 A7:0.3 A7 A7:0.5"                    ← :0.3 = velocity (how hard it hits)
 $: synth "<[c3,eb3,g3] [ab2,c3,eb3]> ~ ~ ~" ← synth notes (c4 = middle C), chords with ,
 _$: "A1*8"                                  ← _ mutes a line
 ```

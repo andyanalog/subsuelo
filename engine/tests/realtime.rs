@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use assert_no_alloc::{assert_no_alloc, AllocDisabler};
 use subsuelo_engine::{
-    kit, pattern, Command, Engine, Garbage, MasterParam, PadMode, PadParam, Sample, SyncPoint,
+    kit, pattern, Command, Engine, Garbage, MasterParam, PadMode, PadParam, Sample, Steps,
+    SyncPoint,
 };
 
 #[cfg(debug_assertions)]
@@ -21,7 +22,7 @@ fn audio_callback_does_not_allocate() {
     // Prepared outside the real-time section: these allocate, which is allowed here.
     let replacement = Arc::new(Sample::mono("replacement", 48000.0, vec![0.2; 4800]));
     let program_a =
-        Box::new(pattern::compile("$: \"A1*4\"\n$: \"[~ A5]*8\"\n$: \"<A10 A11>? A12\"\n$: synth \"[c3,eb3,g3]*4 <c4 d4?>*8\"").unwrap());
+        Box::new(pattern::compile("$: \"A1*4\"\n$: \"[~ A5]*8\"\n$: \"<A10 A11>? A12\"\n$: synth \"[c3,eb3:0.5,g3]*4 <c4 d4:0.3?>*8\"\n$: \"A2:0.5 A2 [A3:0.2 A3]\"").unwrap());
     let program_b = Box::new(pattern::compile("$: \"[A2 A3]*8\"").unwrap());
     let mut out = vec![0.0f32; 512 * 2];
 
@@ -44,8 +45,21 @@ fn audio_callback_does_not_allocate() {
             notes: true,
             clock: true,
         },
-        Command::SetSteps(0, 0x1111),
-        Command::SetSteps(4, 0xFFFF),
+        Command::SetSteps(0, Steps::bar(0x1111)),
+        // A 32-step pad (two bars) with mixed velocities.
+        Command::SetSteps(4, {
+            let mut st = Steps {
+                bits: 0xF0F0_FFFF,
+                len: 32,
+                ..Steps::default()
+            };
+            for (i, v) in st.vel.iter_mut().enumerate() {
+                *v = (i % 10) as u8 + 1;
+            }
+            st
+        }),
+        Command::SetPad(4, PadParam::Pan, -0.7),
+        Command::SetPad(5, PadParam::Pan, 0.4),
         Command::SetProgram(Some(program_a)),
         Command::Play,
     ];
@@ -116,6 +130,12 @@ fn audio_callback_does_not_allocate() {
             for p in 0..16u8 {
                 if (block + p as usize).is_multiple_of(5) {
                     engine.apply(Command::PadDown(p));
+                } else if (block + p as usize).is_multiple_of(7) {
+                    // A MIDI hit with a velocity.
+                    engine.apply(Command::PadHit {
+                        pad: p,
+                        velocity: 0.3,
+                    });
                 }
             }
             // Audio input arriving from an interface, including a burst too big to keep.

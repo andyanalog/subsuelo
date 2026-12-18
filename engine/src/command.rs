@@ -63,6 +63,8 @@ pub enum PadParam {
     High,
     /// Sidechain: a hit on this pad ducks everything else by this much, 0..1 (0 = off)
     Duck,
+    /// Stereo position, -1 (left) … 0 (centre) … 1 (right)
+    Pan,
 }
 
 impl PadParam {
@@ -82,6 +84,7 @@ impl PadParam {
             "mid" => Self::Mid,
             "high" => Self::High,
             "duck" => Self::Duck,
+            "pan" => Self::Pan,
             _ => return None,
         })
     }
@@ -123,6 +126,11 @@ impl MasterParam {
 #[derive(Debug)]
 pub enum Command {
     PadDown(u8),
+    /// A hit with a velocity, 0..1 (MIDI notes).
+    PadHit {
+        pad: u8,
+        velocity: f32,
+    },
     PadUp(u8),
     SetPad(u8, PadParam, f32),
     SetMode(u8, PadMode),
@@ -142,8 +150,8 @@ pub enum Command {
     /// 0..1: how late odd 16th steps land.
     SetSwing(f32),
     SetMetronome(bool),
-    /// 16 steps for a pad as bits (bit 0 = step 1).
-    SetSteps(u8, u16),
+    /// A pad's step pattern: 16 steps (one bar) or 32 (two bars), with a velocity per step.
+    SetSteps(u8, Steps),
     /// New patterns. While playing they start on the next bar line; `None` silences them.
     SetProgram(Option<Box<Program>>),
     /// A live hit that is also written into the step sequencer (quantized to the nearest 16th).
@@ -200,5 +208,83 @@ impl Default for InputStrip {
             reverb: 0.0,
             vocal: crate::vocal::VocalParams::default(),
         }
+    }
+}
+
+/// Most steps a pad can have (two bars of 16ths).
+pub const MAX_STEPS: usize = 32;
+
+/// A pad's step pattern: which steps play, how many there are (16 = one bar, repeating;
+/// 32 = two bars) and each step's velocity level, 1..=10 (10 = full, 5 = half).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Steps {
+    pub bits: u32,
+    pub len: u8,
+    pub vel: [u8; MAX_STEPS],
+}
+
+impl Default for Steps {
+    fn default() -> Self {
+        Self {
+            bits: 0,
+            len: 16,
+            vel: [Steps::FULL; MAX_STEPS],
+        }
+    }
+}
+
+impl Steps {
+    pub const FULL: u8 = 10;
+
+    /// One bar of steps at full velocity (bit 0 = step 1).
+    pub fn bar(bits: u16) -> Self {
+        Self {
+            bits: bits as u32,
+            ..Self::default()
+        }
+    }
+
+    /// Length kept to 16 or 32, steps past it cleared, velocities in 1..=10.
+    pub fn normalized(mut self) -> Self {
+        self.len = if self.len > 16 { 32 } else { 16 };
+        if self.len == 16 {
+            self.bits &= 0xFFFF;
+        }
+        for v in &mut self.vel {
+            *v = (*v).clamp(1, Self::FULL);
+        }
+        self
+    }
+
+    pub fn on(&self, step: usize) -> bool {
+        step < self.len as usize && self.bits & (1 << step) != 0
+    }
+
+    /// Velocity of a step, 0.1..=1.
+    pub fn velocity(&self, step: usize) -> f32 {
+        self.vel
+            .get(step)
+            .copied()
+            .unwrap_or(Self::FULL)
+            .clamp(1, Self::FULL) as f32
+            / Self::FULL as f32
+    }
+
+    /// Turn a step on at `level` (1..=10) or off (0).
+    pub fn set(&mut self, step: usize, level: u8) {
+        if step >= MAX_STEPS {
+            return;
+        }
+        if level == 0 {
+            self.bits &= !(1 << step);
+        } else {
+            self.bits |= 1 << step;
+            self.vel[step] = level.min(Self::FULL);
+        }
+    }
+
+    /// The step for a 16th-note index counted from the song start (handles the second bar).
+    pub fn index(&self, sixteenth: i64) -> usize {
+        sixteenth.rem_euclid(self.len as i64) as usize
     }
 }

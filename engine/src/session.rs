@@ -4,7 +4,9 @@
 //! // session
 //! bpm(120)
 //! master.filter(0.5).crush(0).delay(0.7).reverb(0.8).feedback(0.38).swing(0).volume(0.85)
-//! A1.steps("x...x...x...x...")
+//! A1.steps("x...x...x...x...")             16 steps = one bar, repeating
+//! A1.steps("x...5...x..3x...x...x...x.x.x.xx")  32 steps = two bars; 1–9 = step velocity 10–90%
+//! A1.pan(-0.5)
 //! A13.reverb(0.5).mode("gate")
 //! ```
 //!
@@ -32,11 +34,13 @@ pub struct PadState {
     pub high: f32,
     /// Sidechain: hits duck everything else by this much (0 = off).
     pub duck: f32,
+    /// Stereo position, -1..1.
+    pub pan: f32,
     pub mode: PadMode,
     pub reverse: bool,
     pub muted: bool,
     /// Bit 0 = step 1.
-    pub steps: u16,
+    pub steps: crate::Steps,
 }
 
 impl Default for PadState {
@@ -52,10 +56,11 @@ impl Default for PadState {
             mid: 0.0,
             high: 0.0,
             duck: 0.0,
+            pan: 0.0,
             mode: PadMode::OneShot,
             reverse: false,
             muted: false,
-            steps: 0,
+            steps: crate::Steps::default(),
         }
     }
 }
@@ -116,9 +121,14 @@ fn num(v: f32) -> String {
     }
 }
 
-fn steps_text(bits: u16) -> String {
-    (0..16)
-        .map(|i| if bits & (1 << i) != 0 { 'x' } else { '.' })
+/// "x" = a full hit, "1"–"9" = a hit at 10–90%, "." = rest; 16 or 32 characters.
+fn steps_text(st: &crate::Steps) -> String {
+    (0..st.len as usize)
+        .map(|i| match st.on(i) {
+            false => '.',
+            true if st.vel[i] >= crate::Steps::FULL => 'x',
+            true => char::from(b'0' + st.vel[i].max(1)),
+        })
         .collect()
 }
 
@@ -142,8 +152,9 @@ pub fn generate(s: &Session) -> String {
     let d = PadState::default();
     for (i, p) in s.pads.iter().enumerate() {
         let mut c = String::new();
-        if p.steps != 0 {
-            c += &format!(".steps(\"{}\")", steps_text(p.steps));
+        // A 32-step pad keeps its length even with no hits.
+        if p.steps.bits != 0 || p.steps.len == 32 {
+            c += &format!(".steps(\"{}\")", steps_text(&p.steps));
         }
         if (p.level - d.level).abs() > 0.004 {
             c += &format!(".level({})", num(p.level));
@@ -167,6 +178,9 @@ pub fn generate(s: &Session) -> String {
         if p.duck > 0.004 {
             c += &format!(".duck({})", num(p.duck));
         }
+        if p.pan.abs() > 0.004 {
+            c += &format!(".pan({})", num(p.pan));
+        }
         if p.mode != PadMode::OneShot {
             c += &format!(".mode(\"{}\")", p.mode.name());
         }
@@ -183,10 +197,29 @@ pub fn generate(s: &Session) -> String {
     out.join("\n")
 }
 
+/// The block's header: "// session" with any spacing ("//session" too), or "// session · …".
+fn is_header(s: &str) -> bool {
+    match s.strip_prefix("//").map(str::trim_start) {
+        Some(rest) => {
+            let rest = rest.to_ascii_lowercase();
+            rest.trim_end() == "session" || rest.starts_with("session ·")
+        }
+        None => false,
+    }
+}
+
 /// Is this line part of the session block (a statement or the header)?
 pub fn is_session(line: &str) -> bool {
     let s = line.trim();
-    s == HEADER || s.starts_with("// session ·") || (!s.starts_with("//") && is_session_line(s))
+    is_header(s) || (!s.starts_with("//") && is_session_line(s))
+}
+
+/// Are there session lines below the top block (a pasted or older block)? They'd be
+/// applied too, so the editor folds them into the one block at the top.
+pub fn has_stray_lines(text: &str) -> bool {
+    text[block_len(text)..]
+        .lines()
+        .any(|l| !l.trim().is_empty() && is_session(l))
 }
 
 /// Byte length of the session block at the top of `text` (statements, header and blank lines),
@@ -311,6 +344,7 @@ fn apply_statement(s: &str, st: &mut Session) -> Result<(), String> {
             "reverb" => p.reverb = number(c)?.clamp(0.0, 1.0),
             "filter" => p.filter = number(c)?.clamp(0.0, 1.0),
             "duck" => p.duck = number(c)?.clamp(0.0, 1.0),
+            "pan" => p.pan = number(c)?.clamp(-1.0, 1.0),
             "low" => p.low = number(c)?.clamp(crate::tone::EQ_MIN_DB, crate::tone::EQ_MAX_DB),
             "mid" => p.mid = number(c)?.clamp(crate::tone::EQ_MIN_DB, crate::tone::EQ_MAX_DB),
             "high" => p.high = number(c)?.clamp(crate::tone::EQ_MIN_DB, crate::tone::EQ_MAX_DB),
@@ -318,18 +352,27 @@ fn apply_statement(s: &str, st: &mut Session) -> Result<(), String> {
                 let Arg::Str(text) = &c.arg else {
                     return Err(".steps() needs a string like \"x...x...\"".into());
                 };
-                if text.chars().count() > 16 {
-                    return Err(".steps() takes up to 16 steps".into());
+                let n = text.chars().count();
+                if n > crate::MAX_STEPS {
+                    return Err(".steps() takes 16 steps (one bar) or 32 (two bars)".into());
                 }
-                let mut bits = 0u16;
+                let mut st = crate::Steps {
+                    len: if n > 16 { 32 } else { 16 },
+                    ..Default::default()
+                };
                 for (i, ch) in text.chars().enumerate() {
                     match ch {
-                        'x' | 'X' | '1' | '*' => bits |= 1 << i,
+                        'x' | 'X' | '*' => st.set(i, crate::Steps::FULL),
+                        '1'..='9' => st.set(i, ch as u8 - b'0'),
                         '.' | '-' | '_' | '0' | ' ' => {}
-                        _ => return Err("use x for a hit and . for a rest".into()),
+                        _ => {
+                            return Err(
+                                "use x for a hit, 1–9 for a softer hit and . for a rest".into()
+                            )
+                        }
                     }
                 }
-                p.steps = bits;
+                p.steps = st;
             }
             "mode" => {
                 p.mode = match &c.arg {
@@ -382,7 +425,7 @@ mod tests {
             ..Session::default()
         };
         s.master.filter = 0.3;
-        s.pads[0].steps = 0b0001_0001_0001_0001;
+        s.pads[0].steps = crate::Steps::bar(0b0001_0001_0001_0001);
         s.pads[1].pitch = -3.0;
         s.pads[12] = PadState {
             reverb: 0.5,
@@ -434,7 +477,10 @@ mod tests {
         let e = apply("bpm(120)\nA1.wobble(3)", &Session::default()).unwrap_err();
         assert_eq!(e.to_string(), "Line 2: .wobble() isn't a pad setting");
         let e = apply("A1.steps(\"x?\")", &Session::default()).unwrap_err();
-        assert_eq!(e.message, "use x for a hit and . for a rest");
+        assert_eq!(
+            e.message,
+            "use x for a hit, 1–9 for a softer hit and . for a rest"
+        );
         let e = apply("master.wah(1)", &Session::default()).unwrap_err();
         assert_eq!(e.message, "master has no .wah()");
         let e = apply("bpm 120", &Session::default()).unwrap_err();
@@ -477,5 +523,79 @@ mod tests {
         let t = "// session\nA1.low(-90).mid(40).filter(2)";
         let p = apply(t, &Session::default()).unwrap().unwrap().pads[0];
         assert_eq!((p.low, p.mid, p.filter), (-24.0, 12.0, 1.0));
+    }
+
+    #[test]
+    fn headers_with_any_spacing_and_stray_blocks() {
+        assert!(is_session("// session") && is_session("//session") && is_session("//   Session"));
+        assert!(is_session("// session · 120 BPM"));
+        assert!(!is_session("// sessions of the week") && !is_session("// A1.steps(\"x\")"));
+        let one = "// session\nbpm(120)\nA1.level(0.5)\n\n// kick\n$: \"A1*4\"\n";
+        assert!(!has_stray_lines(one));
+        let two = "// session\nbpm(120)\n\n// kick\n$: \"A1*4\"\nA1.level(0.9)\n";
+        assert!(has_stray_lines(two), "a live A1 line after the patterns");
+        let under_comment = "// my set\n// session\nbpm(90)\n";
+        assert!(
+            has_stray_lines(under_comment),
+            "block below a comment isn't the top block"
+        );
+        assert!(
+            !has_stray_lines("// session\nbpm(1)\n\n//A1.level(0.2)\n"),
+            "commented-out lines are fine"
+        );
+    }
+
+    #[test]
+    fn thirty_two_steps_velocities_and_pan_round_trip() {
+        let mut s = Session::default();
+        let mut st = crate::Steps {
+            len: 32,
+            ..Default::default()
+        };
+        st.set(0, 10);
+        st.set(4, 5);
+        st.set(11, 3);
+        st.set(31, 10);
+        s.pads[2].steps = st;
+        s.pads[3].steps = crate::Steps {
+            len: 32,
+            ..Default::default()
+        }; // two empty bars
+        s.pads[4].pan = -0.5;
+        let text = generate(&s);
+        assert!(
+            text.contains("A3.steps(\"x...5......3...................x\")"),
+            "{text}"
+        );
+        assert!(
+            text.contains("A4.steps(\"................................\")"),
+            "length kept"
+        );
+        assert!(text.contains("A5.pan(-0.5)"), "{text}");
+        assert_eq!(apply(&text, &Session::default()).unwrap().unwrap(), s);
+        // 17–31 characters means two bars; 16 or fewer means one.
+        let p = apply("A1.steps(\"x................x\")", &Session::default())
+            .unwrap()
+            .unwrap()
+            .pads[0];
+        assert_eq!((p.steps.len, p.steps.bits), (32, 1 | 1 << 17));
+        let p = apply("A1.steps(\"x.5\")", &Session::default())
+            .unwrap()
+            .unwrap()
+            .pads[0];
+        assert_eq!((p.steps.len, p.steps.vel[2]), (16, 5));
+        assert!(apply(
+            &format!("A1.steps(\"{}\")", "x".repeat(33)),
+            &Session::default()
+        )
+        .is_err());
+        assert_eq!(
+            apply("A1.pan(3)", &Session::default())
+                .unwrap()
+                .unwrap()
+                .pads[0]
+                .pan,
+            1.0
+        );
     }
 }
