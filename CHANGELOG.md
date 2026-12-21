@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0 (December 2026)
+**New**
+- **Windows**: a Windows 10/11 installer in every release (`Subsuelo-Setup.exe`), built and tested on Windows on every push. The app shows Windows' shortcuts (Ctrl) and settings, and the MIDI panel explains how to reach Ableton with loopMIDI (Windows can't create Subsuelo's own MIDI port). Audio goes through WASAPI; ASIO and signing come later.
+
 ## 0.5.0 (December 2026)
 **New**
 - The synth has its own view (**Synth**, next to Pads / Both / Code) and can open in its own window (**Synth window**), like the pads and the code. While the synth is in front, the laptop keys play it, like most music apps: `A` to `'` are the white keys, `W E T Y U O P` the black ones, `Z` / `X` an octave down / up. The pads don't sound from the keys then, and in the Pads view the synth doesn't. Notes are let go when you switch views or windows.

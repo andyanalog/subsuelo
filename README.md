@@ -1,6 +1,6 @@
 # Subsuelo
 
-A pad sampler and live-coding instrument for macOS, built to play next to other instruments, synths and DAWs.
+A pad sampler and live-coding instrument for macOS and Windows, built to play next to other instruments, synths and DAWs.
 Native Rust audio engine, Svelte interface in a Tauri window. Open source (GPL-3.0-or-later).
 
 ## Download
@@ -10,9 +10,15 @@ Native Rust audio engine, Svelte interface in a Tauri window. Open source (GPL-3
 2. Open Subsuelo. The first time, macOS stops it, because the app isn't signed with an Apple Developer ID yet. Go to **System Settings → Privacy & Security**, scroll down to the message about Subsuelo and click **Open Anyway**, then **Open**. You only do this once per version.
 3. Press **Play**, hit the pads (keys `1–4`, `Q–R`, `A–F`, `Z–V`), and open the **Code** view to start live coding. The first time you record, macOS asks for microphone access.
 
+**[⬇ Download Subsuelo for Windows](https://github.com/andyanalog/subsuelo/releases/latest/download/Subsuelo-Setup.exe)** (new, from 0.6): Windows 10 or 11, 64-bit.
+
+1. Run `Subsuelo-Setup.exe`. The installer isn't signed yet, so Windows may say "Windows protected your PC": click **More info**, then **Run anyway**.
+2. If recording stays silent, allow the microphone in **Settings → Privacy & security → Microphone** ("Let desktop apps access your microphone").
+3. MIDI to Ableton: Windows can't create Subsuelo's own MIDI port, so make one with the free [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) and choose it in Subsuelo's MIDI panel. Audio uses Windows' standard driver (WASAPI), with a bit more delay than on a Mac; ASIO support may come later.
+
 Projects, Export, the Inputs panel, Settings, colors and Help are in the **☰** menu at the top right.
 
-## What it does (0.5)
+## What it does (0.6)
 - **Pads**: 4 banks × 16 pads of samples (drop audio files, or record them). One shot, gate or loop, reverse, pitch, trim and crop. Per pad: level, pan, drive, delay and reverb sends, a filter, a 3-band EQ and sidechain ducking.
 - **Sequencing**: a step sequencer on every pad, 16 steps (one bar) or 32 (two bars), with a velocity per step, plus code patterns (below) that switch on the bar line. Swing, metronome, step recording. MIDI controllers play pads with velocity.
 - **Synth**: 16-voice synth with presets, in its own view or window; play it with the laptop keys, a MIDI keyboard (channel 5), the on-screen keyboard or code.
@@ -48,7 +54,8 @@ _$: "A1*8"                                  ← _ mutes a line
 - **Or offline**: ☰ → **Export…** renders N bars to stem WAVs, a .mid and the samples, faster than real time.
 
 ## Known limitations
-- macOS only for now, signed ad hoc: fine on your own Mac; other Macs will warn until it's signed and notarized.
+- Not signed yet: the Mac app is signed ad hoc and the Windows installer not at all, so both warn once until they're properly signed.
+- Windows: no ASIO yet (WASAPI only), no built-in MIDI port (use loopMIDI), and live stems to Ableton need a multichannel device (Export works the same everywhere). Tested by the build machines; less tested by hand than the Mac version.
 - Synth notes from code aren't sent on MIDI out or written to the exported .mid (pad hits and MIDI-played synth notes are fine).
 - The input stem (17–18) doesn't fit 16-channel outputs such as BlackHole 16ch; record the input straight from your interface in Live.
 - OVERDUB records one pass per press.

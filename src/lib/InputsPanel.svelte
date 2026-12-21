@@ -1,4 +1,5 @@
 <script>
+  import { micSettings } from './platform.js';
   // Live inputs: up to 4 strips from the audio interface, each a mono channel or a stereo pair,
   // with gain, monitoring through Subsuelo, drive and effect sends. REC records the chosen one.
   import Knob from './Knob.svelte';
@@ -132,7 +133,7 @@
     <button class="btn small" disabled={strips.every((s) => s.on)} onclick={add}>Add input</button>
   </div>
   {#if error}<p class="note err">{error}</p>{/if}
-  {#if silent && !error}<p class="note err">No sound is coming in. If it's the Mac's microphone, allow Subsuelo in System Settings → Privacy &amp; Security → Microphone, then turn the input off and on.</p>{/if}
+  {#if silent && !error}<p class="note err">No sound is coming in. If it's the computer's microphone, allow it in {micSettings}, then turn the input off and on.</p>{/if}
   {#each strips as s, i}
     {#if s.on}
       <div class="strip">

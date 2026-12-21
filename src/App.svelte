@@ -1,4 +1,5 @@
 <script>
+  import { shortcut, modName } from './lib/platform.js';
   import { dbFmt, filterFmt, panFmt } from './lib/format.js';
   import { onMount } from 'svelte';
   import Knob from './lib/Knob.svelte';
@@ -27,7 +28,7 @@
   const SLOTS = Array.from({ length: 16 }, (_, i) => i);
     const VIEWS = [['studio', 'Pads'], ['split', 'Both'], ['code', 'Code'], ['synth', 'Synth']];
   const SKINS = [['studio', 'Studio', '#1d1f23', '#ff6a4d'], ['mono', 'Black and white', '#000', '#fff'], ['blue', 'Blue and white', '#0b3a8c', '#fff'], ['term', 'Black and green', '#000', '#3ee07f'], ['paper', 'White and black', '#f2f1ec', '#121212'], ['yellow', 'Yellow and black', '#f7c41d', '#111']];
-  const DEFAULT_CODE = `// patterns: each $: line loops one bar. Cmd+Enter plays them.
+  const DEFAULT_CODE = `// patterns: each $: line loops one bar. ${modName}+Enter plays them.
 // $: "A1*4"
 // $: "~ A2 ~ A2"
 // $: "[~ A5]*4"
@@ -750,7 +751,7 @@
         <button class="btn" class:on={cur.reverse} onclick={toggleReverse}>Reverse</button>
                 <button class="btn" class:on={cur.muted} onclick={() => toggleMute()}>Mute</button>
         <button class="btn" onclick={pickSamples} title="Load audio files onto this pad (and the next ones)">Load…</button>
-                {#if cur.name && (cur.start > 0 || cur.end < 1)}<button class="btn" onclick={cropSelected} title="Keep only the trimmed part (saves memory and disk; ⌘Z undoes)">Crop</button>{/if}
+                {#if cur.name && (cur.start > 0 || cur.end < 1)}<button class="btn" onclick={cropSelected} title="Keep only the trimmed part (saves memory and disk; {shortcut('Z')} undoes)">Crop</button>{/if}
         {#if cur.name}<button class="btn" onclick={clearSelected} title="Empty this pad">Clear</button>{/if}
       </div>
       <div class="knobs">
@@ -794,7 +795,7 @@
           <button class:on={capBars === 0} title="Record until you press the pad again (up to 2 minutes); while playing it starts on the downbeat and ends on a bar line" onclick={() => (capBars = 0)}>Free</button>
         </div>
         <span class="unit-label">{capBars === 0 ? 'until pressed' : 'bars'}</span>
-        <span class="hint">Keys 1–4 · Q–R · A–F · Z–V · Shift mutes · Space plays · ⌘Z undo · Esc stops sounds · ? help</span>
+        <span class="hint">Keys 1–4 · Q–R · A–F · Z–V · Shift mutes · Space plays · {shortcut('Z')} undo · Esc stops sounds · ? help</span>
       </div>
       <div class="pads">
         {#each SLOTS as i}

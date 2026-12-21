@@ -1,13 +1,14 @@
 name: Release
 
-# Push a tag like v0.2.0 (it must match "version" in src-tauri/tauri.conf.json):
-# builds one app for Apple Silicon and Intel Macs, with Ableton Link, and publishes it on
-# the Releases page. Subsuelo.dmg is also uploaded under that fixed name, so
+# Push a tag like v0.5.0 (it must match "version" in src-tauri/tauri.conf.json):
+# builds the Mac app (Apple Silicon and Intel) and the Windows installer, both with
+# Ableton Link, and publishes them on the Releases page under fixed names too, so
 #   https://github.com/andyanalog/subsuelo/releases/latest/download/Subsuelo.dmg
-# always downloads the newest version.
+#   https://github.com/andyanalog/subsuelo/releases/latest/download/Subsuelo-Setup.exe
+# always download the newest version.
 #
-# Signing: the app is signed ad hoc for now (people allow it once in Privacy & Security).
-# Developer ID signing and notarization come later, with an Apple Developer account.
+# Signing: the Mac app is signed ad hoc and the Windows installer isn't signed yet
+# (people allow each once). Proper signing comes later.
 on:
   push:
     tags: ['v*']
@@ -39,7 +40,81 @@ jobs:
             exit 1
           fi
 
-      - name: Release notes (this version's CHANGELOG section + how to open it)
+      - name: Build (universal, with Ableton Link)
+        run: npm run tauri build -- --target universal-apple-darwin --features link
+
+      - name: Collect the disk image
+        run: |
+          dmg=$(find target/universal-apple-darwin/release/bundle/dmg -name '*.dmg' | head -n 1)
+          if [ -z "$dmg" ]; then
+            echo "::error::No universal .dmg found"
+            exit 1
+          fi
+          mkdir out
+          cp "$dmg" out/
+          cp "$dmg" out/Subsuelo.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: out/
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Check the tag matches the app version
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in src-tauri/tauri.conf.json"
+            exit 1
+          fi
+
+      - name: Build (installer, with Ableton Link)
+        run: npm run tauri build -- --bundles nsis --features link
+
+      - name: Collect the installer
+        run: |
+          exe=$(find target/release/bundle/nsis -name '*-setup.exe' | head -n 1)
+          if [ -z "$exe" ]; then
+            echo "::error::No installer found"
+            exit 1
+          fi
+          mkdir out
+          cp "$exe" out/
+          cp "$exe" out/Subsuelo-Setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/
+
+  publish:
+    # The Mac build must work; a failed Windows build doesn't hold the release back
+    # (it goes out Mac-only, and says so).
+    needs: [mac, windows]
+    if: ${{ always() && needs.mac.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release notes (this version's CHANGELOG section + how to install)
+        env:
+          WINDOWS_OK: ${{ needs.windows.result == 'success' }}
         run: |
           version=${GITHUB_REF_NAME#v}
           awk -v v="$version" '
@@ -47,28 +122,25 @@ jobs:
             /^## / && on { exit }
             on { print }
           ' CHANGELOG.md > notes.md
-          cat >> notes.md <<'EOF'
+          cat >> notes.md <<'NOTES'
 
           ## Install
-          Download **Subsuelo.dmg** below (Apple Silicon and Intel, macOS 11 or later), open it and drag Subsuelo onto Applications.
+          **Mac:** download **Subsuelo.dmg** below (Apple Silicon and Intel, macOS 11 or later), open it and drag Subsuelo onto Applications. The first time you open it, macOS stops it because the app isn't signed with an Apple Developer ID yet: go to **System Settings → Privacy & Security**, click **Open Anyway** next to the message about Subsuelo, then **Open**. Once per version.
+          NOTES
+          if [ "$WINDOWS_OK" = "true" ]; then
+            cat >> notes.md <<'NOTES'
 
-          The first time you open it, macOS stops it because the app isn't signed with an Apple Developer ID yet: go to **System Settings → Privacy & Security**, click **Open Anyway** next to the message about Subsuelo, then **Open**. Once per version.
-          EOF
+          **Windows:** download **Subsuelo-Setup.exe** below (Windows 10 or 11, 64-bit) and run it. The installer isn't signed yet, so Windows may show "Windows protected your PC": click **More info**, then **Run anyway**. MIDI to Ableton on Windows needs a port made with the free loopMIDI app (Subsuelo's MIDI panel explains).
+          NOTES
+          else
+            printf '\n**Windows:** no installer in this release (its build failed).\n' >> notes.md
+          fi
           cat notes.md
-
-      - name: Build (universal, with Ableton Link)
-        run: npm run tauri build -- --target universal-apple-darwin --features link
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          dmg=$(find target/universal-apple-darwin/release/bundle/dmg -name '*.dmg' | head -n 1)
-          if [ -z "$dmg" ]; then
-            echo "::error::No universal .dmg found"
-            exit 1
-          fi
-          # The versioned file, plus the same file as Subsuelo.dmg for the fixed download link.
-          cp "$dmg" Subsuelo.dmg
-          gh release create "$GITHUB_REF_NAME" "$dmg" Subsuelo.dmg \
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" dist/* \
             --title "Subsuelo $GITHUB_REF_NAME" --notes-file notes.md --latest

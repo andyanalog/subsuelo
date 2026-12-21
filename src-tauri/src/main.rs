@@ -362,6 +362,15 @@ fn ring_for(state: &AppState, kind: capture::Kind) -> &Arc<CaptureRing> {
     }
 }
 
+/// When a take heard nothing: where this computer lets apps use the microphone.
+#[cfg(target_os = "macos")]
+const NO_INPUT_HELP: &str = "Nothing came in from the input. Check System Settings → Privacy & Security → Microphone (when running with npm run app, allow your terminal app).";
+#[cfg(windows)]
+const NO_INPUT_HELP: &str = "Nothing came in from the input. Check Settings → Privacy & security → Microphone, and turn on “Let desktop apps access your microphone”.";
+#[cfg(not(any(target_os = "macos", windows)))]
+const NO_INPUT_HELP: &str =
+    "Nothing came in from the input. Check that it's connected and not muted.";
+
 /// Make the recording into the pad's sample. Called once the ring holds up to `to`.
 fn finish_capture(state: &AppState, a: &mut ActiveCapture, to: u64) -> Result<String, String> {
     let ring = ring_for(state, a.kind).clone();
@@ -374,7 +383,7 @@ fn finish_capture(state: &AppState, a: &mut ActiveCapture, to: u64) -> Result<St
             .load(std::sync::atomic::Ordering::Relaxed)
             == a.heard_at_start
     {
-        return Err("Nothing came in from the input. On macOS, check System Settings → Privacy & Security → Microphone (when running with npm run app, allow your terminal app).".into());
+        return Err(NO_INPUT_HELP.into());
     }
     if let Some((dub, old, _)) = &a.dub {
         let mut nl = old.channel(0).to_vec();

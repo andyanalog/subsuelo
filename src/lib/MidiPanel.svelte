@@ -28,7 +28,7 @@
   <div class="head">
     <b>MIDI</b>
     <i class="led" class:lit title="MIDI input activity"></i>
-    {#if ports.virtual_ports}<span class="note">Other apps see a port called <b>Subsuelo</b>.</span>{/if}
+    {#if ports.virtual_ports}<span class="note">Other apps see a port called <b>Subsuelo</b>.</span>{:else}<span class="note">Windows can’t make a port for other apps by itself: to reach Ableton, create one in the free loopMIDI app, then choose it below as the output (and in Ableton as an input).</span>{/if}
     <button class="btn small" onclick={refresh}>Rescan</button>
   </div>
 

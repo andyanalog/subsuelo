@@ -1,4 +1,5 @@
 <script>
+  import { shortcut } from './platform.js';
   // The ☰ menu: project file actions, panels (Synth, Inputs), colors, settings and help, out of the header.
   // Keyboard: Enter/Space/↓ opens, ↑↓ move, Home/End, Esc closes; click outside closes.
   let {
@@ -76,16 +77,16 @@
     <div bind:this={panel} class="menu" role="menu" aria-label="Menu" onkeydown={keyInMenu}>
       {#if file}
         <div class="group" role="group" aria-label="Project">
-          <button role="menuitem" onclick={() => act(onnew)}>New project<kbd>⌘N</kbd></button>
-          <button role="menuitem" onclick={() => act(onopen)}>Open…<kbd>⌘O</kbd></button>
+          <button role="menuitem" onclick={() => act(onnew)}>New project<kbd>{shortcut('N')}</kbd></button>
+          <button role="menuitem" onclick={() => act(onopen)}>Open…<kbd>{shortcut('O')}</kbd></button>
           {#if recent.length}
             <div class="sub" role="group" aria-label="Recent projects">
               <span class="lab">Recent</span>
               {#each recent as r}<button role="menuitem" class="recent" title={r.path} onclick={() => act(() => onrecent(r.path))}>{r.name}</button>{/each}
             </div>
           {/if}
-          <button role="menuitem" onclick={() => act(onsave)}>Save<kbd>⌘S</kbd></button>
-          <button role="menuitem" onclick={() => act(onsaveas)}>Save as…<kbd>⇧⌘S</kbd></button>
+          <button role="menuitem" onclick={() => act(onsave)}>Save<kbd>{shortcut('S')}</kbd></button>
+          <button role="menuitem" onclick={() => act(onsaveas)}>Save as…<kbd>{shortcut('S', { shift: true })}</kbd></button>
           <button role="menuitemcheckbox" aria-checked={exportOpen} onclick={() => act(onexport)}>Export…<span class="tick">{exportOpen ? '✓' : ''}</span></button>
         </div>
                 <hr />

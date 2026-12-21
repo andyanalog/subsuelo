@@ -1,4 +1,5 @@
 <script>
+  import { shortcut } from './platform.js';
   // The code view: session block on top (kept in step with the pads), patterns below.
   // Cmd/Ctrl+Enter runs, Cmd/Ctrl+. hushes, Esc leaves the editor.
     import { onMount } from 'svelte';
@@ -128,8 +129,8 @@
   <div class="head">
     <h2>Code</h2>
     <div class="row">
-      <button class="btn on" onclick={onrun}>Run<span class="hint"> · ⌘↵</span></button>
-            <button class="btn" onclick={onhush}>Hush<span class="hint"> · ⌘.</span></button>
+      <button class="btn on" onclick={onrun}>Run<span class="hint"> · {shortcut('↵')}</span></button>
+            <button class="btn" onclick={onhush}>Hush<span class="hint"> · {shortcut('.')}</span></button>
       <button class="btn" class:lit={visuals} aria-pressed={visuals} title="Spectrum and waveform behind the code" onclick={() => (visuals = !visuals)}>Visuals</button>
     </div>
   </div>

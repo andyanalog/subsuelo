@@ -41,3 +41,23 @@ jobs:
       - run: cargo test -p subsuelo-app --features link
       # Stress test with budgets: fails if the engine uses too much of each audio block.
       - run: cargo run --release -p subsuelo-engine --example bench -- --check
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      # Lint finds code that only breaks on Windows (it compiles every target there).
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test -p subsuelo-engine
+      - run: cargo test -p subsuelo-app
+      # Ableton Link's C++ builds with the CMake and compiler these machines come with.
+      - run: cargo build -p subsuelo-app --features link

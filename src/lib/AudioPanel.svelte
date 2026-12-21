@@ -1,4 +1,5 @@
 <script>
+  import { isMac } from './platform.js';
   // Output device and buffer size, switched while running.
   import { untrack } from 'svelte';
   import * as engine from './engine.js';
@@ -103,9 +104,9 @@
     </div>
     {#if stems.missing.length}
             {#if stems.missing.length === 1 && stems.missing[0] === 'Input'}
-        <p class="note">This output has {audio?.channels ?? 2} channels: every stem fits except the input (17–18). Record the input straight from your interface in Ableton, or use an 18-channel output such as BlackHole 64ch.</p>
+        <p class="note">This output has {audio?.channels ?? 2} channels: every stem fits except the input (17–18). Record the input straight from your interface in Ableton{isMac ? ', or use an 18-channel output such as BlackHole 64ch' : ', or use an output with 18 or more channels'}.</p>
       {:else}
-        <p class="note">This output has {audio?.channels ?? 2} channels: {stems.missing.join(', ')} {stems.missing.length === 1 ? "doesn't" : "don't"} fit. To record the stems in Ableton, choose BlackHole 16ch here and as Ableton's input (all but the input stem), or BlackHole 64ch for all of them.</p>
+        <p class="note">This output has {audio?.channels ?? 2} channels: {stems.missing.join(', ')} {stems.missing.length === 1 ? "doesn't" : "don't"} fit. {#if isMac}To record the stems in Ableton, choose BlackHole 16ch here and as Ableton's input (all but the input stem), or BlackHole 64ch for all of them.{:else}To record the stems in Ableton, choose an output with 16 or more channels here (an interface with loopback, or a virtual multichannel driver) and the same device as Ableton's input. Or use ☰ → Export, which writes every stem to WAV files.{/if}</p>
       {/if}
     {/if}
   {/if}
