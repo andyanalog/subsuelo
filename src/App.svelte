@@ -465,6 +465,14 @@
     else if (arm) say(`${arm === 'rec' ? 'REC' : 'RESAMPLE'} armed: pick a pad`, 0);
     else notice = '';
   }
+  // Where a monitored voice's delay comes from (Inputs panel), in ms.
+  const monitorDelay = $derived({
+    input: status.input_ms ?? 0,
+    output: status.latency_ms ?? 0,
+    buffer: audio?.buffer && audio.buffer !== 'default' ? (Number(audio.buffer) / audio.sample_rate) * 1000 : 0,
+    fx: status.fx_ms ?? [0, 0, 0, 0],
+    device: audio?.device ?? '',
+  });
     let inputApplied = false;
   async function capture(pad) {
     const kind = arm;
@@ -710,7 +718,7 @@
   {/if}
 
   {#if showInputs && isMain}
-    <section class="unit"><InputsPanel bind:strips bind:recSource bind:channels={inChannels} peaks={status.input_peaks ?? [0, 0, 0, 0]} reduction={status.input_reduction ?? [0, 0, 0, 0]} onchange={saveInputs} /></section>
+    <section class="unit"><InputsPanel bind:strips bind:recSource bind:channels={inChannels} peaks={status.input_peaks ?? [0, 0, 0, 0]} reduction={status.input_reduction ?? [0, 0, 0, 0]} delay={monitorDelay} onchange={saveInputs} /></section>
   {/if}
 
   {#if showExport && isMain}

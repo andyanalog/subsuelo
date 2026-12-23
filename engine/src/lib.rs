@@ -1179,6 +1179,9 @@ impl Engine {
         self.in_seen += n;
         if self.in_seen as f32 >= self.sr * 0.25 {
             self.in_trim = self.in_low.saturating_sub(n + INPUT_MARGIN);
+            // What stays once the spare is gone.
+            self.status
+                .set_input_wait(self.in_low.saturating_sub(n).min(INPUT_MARGIN) as u32);
             self.in_low = usize::MAX;
             self.in_seen = 0;
         }

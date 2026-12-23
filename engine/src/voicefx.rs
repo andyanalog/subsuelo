@@ -4,8 +4,9 @@
 //! - **Tune and harmonies**: pitch-synchronous overlap-add (TD-PSOLA). Grains two periods long
 //!   are taken from the voice one whole period apart, and laid down at the period of the note
 //!   wanted. The vowel colour (formants) stays put, so a voice moved a fifth still sounds like
-//!   the same singer: the "Messina" / Prismizer sound. This needs a fixed look-back of about
-//!   32 ms, so tuned and harmony voices come out that much after the dry voice.
+//!   the same singer: the "Messina" / Prismizer sound. This needs a fixed look-back of 2.6
+//!   periods of the lowest pitch followed, so tuned and harmony voices come out that much
+//!   after the dry voice: 33 ms down to 80 Hz, 16 ms if 165 Hz is low enough ([`RANGES`]).
 //! - **Vocoder**: 16 bands from 100 Hz to 8 kHz. The voice's level in each band shapes the
 //!   carrier: the synth (whatever it plays, from keys or code) or a buzz at the voice's own
 //!   (tuned) pitch, which needs no keys at all.
@@ -42,6 +43,11 @@ pub const HARMONY_KEYS: u8 = 1;
 /// Fixed intervals above/below the voice ([`CHORDS`]).
 pub const HARMONY_INTERVALS: u8 = 2;
 
+/// Voice ranges: the lowest pitch followed (Hz). Pitch can only be known after hearing a couple
+/// of periods, so the higher this is, the sooner tuned and harmony voices come out. A voice
+/// that goes below its range passes through untuned.
+pub const RANGES: [f32; 3] = [80.0, 120.0, 165.0];
+
 /// Vocoder carrier: the synth.
 pub const CARRIER_SYNTH: u8 = 0;
 /// Vocoder carrier: a buzz at the voice's own (tuned) pitch.
@@ -65,6 +71,8 @@ pub struct VoiceParams {
     pub vocoder: f32,
     /// [`CARRIER_SYNTH`] or [`CARRIER_VOICE`].
     pub carrier: u8,
+    /// Index into [`RANGES`].
+    pub range: u8,
 }
 
 impl Default for VoiceParams {
@@ -78,6 +86,7 @@ impl Default for VoiceParams {
             harmony_level: 0.7,
             vocoder: 0.0,
             carrier: CARRIER_SYNTH,
+            range: 0,
         }
     }
 }
@@ -94,12 +103,10 @@ impl VoiceParams {
     }
 }
 
-/// Lowest pitch followed (Hz): sets the look-back.
-const MIN_HZ: f32 = 80.0;
 const MAX_HZ: f32 = 1000.0;
-/// Detection: about this rate, this window, this hop.
+/// Detection: about this rate, this window (in periods of the lowest pitch), this hop.
 const DET_RATE: f32 = 12_000.0;
-const DET_WINDOW_S: f32 = 0.032;
+const DET_WINDOW_PERIODS: f32 = 2.56;
 const DET_HOP_S: f32 = 0.008;
 const DET_RING: usize = 2048;
 const HISTORY: usize = 32;
@@ -154,10 +161,15 @@ fn fit_to_scale(n: i32, key: u8, scale: u8) -> i32 {
     n
 }
 
+/// The lowest pitch followed (Hz) for a range index.
+fn min_hz(range: u8) -> f32 {
+    RANGES[(range as usize).min(RANGES.len() - 1)]
+}
+
 /// How far the tuned voice trails the dry one at sample rate `sr` (frames): grains need to
-/// look back two and a half periods of the lowest pitch followed.
-pub fn latency_frames(sr: f32) -> u64 {
-    (2.6 * sr / MIN_HZ).ceil() as u64
+/// look back two and a half periods of the lowest pitch followed in this range.
+pub fn latency_frames(sr: f32, range: u8) -> u64 {
+    (2.6 * sr / min_hz(range)).ceil() as u64
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -247,26 +259,25 @@ impl VoiceFx {
     pub fn new(sr: f32) -> Self {
         let dec = (sr / DET_RATE).round().max(1.0) as usize;
         let det_sr = sr / dec as f32;
-        let max_period = sr / MIN_HZ;
-        let det_window = (DET_WINDOW_S * det_sr) as usize;
-        let tau_max = (det_sr / MIN_HZ).ceil() as usize + 1;
+        // Buffers for the lowest range, the longest: changing range never allocates.
+        let longest = (det_sr / RANGES[0]).ceil() as usize + 1;
         let mut v = Self {
             p: VoiceParams::default(),
             sr,
             t: 0,
-            latency: latency_frames(sr),
-            max_period,
+            latency: 0,
+            max_period: 0.0,
             unvoiced_period: (sr / 200.0).round(),
             inp: vec![0.0; RING].into_boxed_slice(),
             dec,
             aa: [Biquad::new(FilterKind::LowPass, sr, det_sr * 0.4, 0.707); 2],
             det: vec![0.0; DET_RING].into_boxed_slice(),
             det_w: 0,
-            det_window,
+            det_window: 0,
             det_hop: (DET_HOP_S * det_sr) as usize,
             tau_min: (det_sr / MAX_HZ).floor().max(2.0) as usize,
-            tau_max,
-            yin: vec![0.0; tau_max + 2].into_boxed_slice(),
+            tau_max: 0,
+            yin: vec![0.0; longest + 2].into_boxed_slice(),
             hist: [Analysis::default(); HISTORY],
             hist_w: 0,
             level: 0.0,
@@ -297,7 +308,19 @@ impl VoiceFx {
             v.mod_bp[b] = [bp; 2];
             v.car_bp[b] = [bp; 2];
         }
+        v.set_range(0);
         v
+    }
+
+    /// Look-back and pitch detection for a range (no allocation).
+    fn set_range(&mut self, range: u8) {
+        let lowest = min_hz(range);
+        let det_sr = self.sr / self.dec as f32;
+        self.latency = latency_frames(self.sr, range);
+        self.max_period = self.sr / lowest;
+        self.det_window = (DET_WINDOW_PERIODS / lowest * det_sr) as usize;
+        self.tau_max = (det_sr / lowest).ceil() as usize + 1;
+        self.hist = [Analysis::default(); HISTORY];
     }
 
     /// How far tuned and harmony voices trail the dry voice (frames).
@@ -321,8 +344,13 @@ impl VoiceFx {
         if p.harmony > HARMONY_INTERVALS {
             p.harmony = HARMONY_OFF;
         }
+        p.range = p.range.min(RANGES.len() as u8 - 1);
+        let new_range = p.range != self.p.range;
         self.p = p;
-        if was_off && p.uses_pitch() {
+        if new_range {
+            self.set_range(p.range);
+        }
+        if (was_off || new_range) && p.uses_pitch() {
             // Start clean: nothing stale in the grain buffers.
             self.lead.reset(self.t);
             for h in &mut self.harm {
@@ -645,8 +673,11 @@ impl VoiceFx {
             c0
         };
         let half = if p_in > 0.0 { p_in.max(hop) } else { hop };
+        // Never wider than the look-ahead: the grain would start before what's playing now,
+        // and that part would come round again a buffer later.
+        let half = half.min(self.max_period);
         let hw = half.round().max(2.0) as i64;
-        let norm = hop / half;
+        let norm = (hop / half).min(1.0);
         let ci = c.floor();
         let frac = (c - ci) as f32;
         let ci = ci as i64;
@@ -966,6 +997,96 @@ mod tests {
         assert!(rms > 0.02, "{rms}");
         let got = measure(&l[15_000..]);
         assert!((got / 220.0 - 1.0).abs() < 0.03, "{got}");
+    }
+
+    /// How many frames `y` trails `x` (best match over 0..max).
+    fn trail(x: &[f32], y: &[f32], max: usize) -> usize {
+        let (from, n) = (20_000, 6_000);
+        let score = |d: usize| -> f32 { (0..n).map(|i| x[from + i] * y[from + i + d]).sum() };
+        (0..max)
+            .max_by(|&a, &b| score(a).total_cmp(&score(b)))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_higher_range_brings_the_tuned_voice_out_sooner() {
+        // A word with vibrato.
+        let wobble = |i: usize| 220.0 + 40.0 * (i as f32 / SR * 56.0).sin();
+        let mut trails = Vec::new();
+        for range in 0..RANGES.len() as u8 {
+            let mut fx = VoiceFx::new(SR);
+            fx.configure(&VoiceParams {
+                tune: 1.0,
+                scale: 1,
+                range,
+                ..VoiceParams::default()
+            });
+            // Still in tune: 227 Hz snaps to A3.
+            let x = voice(|_| 227.0, 1.0);
+            let (l, _) = run(&mut fx, &x, |_| 0.0);
+            let got = measure(&l[30_000..]);
+            assert!((got / 220.0 - 1.0).abs() < 0.01, "range {range}: {got} Hz");
+            // A word that starts out of silence comes out `latency` later.
+            let mut x = vec![0.0; 24_000];
+            x.extend(voice(wobble, 0.4));
+            let (l, _) = run(&mut fx, &x, |_| 0.0);
+            let at = |v: &[f32]| v.iter().skip(20_000).position(|s| s.abs() > 0.05).unwrap();
+            let d = at(&l) as i64 - at(&x) as i64;
+            let want = latency_frames(SR, range) as i64;
+            assert!(
+                (d - want).abs() < 300,
+                "range {range}: {d} frames, not {want}"
+            );
+            trails.push(want);
+        }
+        assert_eq!(trails, [1560, 1040, 757]);
+    }
+
+    #[test]
+    fn a_voice_below_its_range_passes_through() {
+        // 100 Hz with the high range: no pitch followed, the voice comes out as sung.
+        let mut fx = VoiceFx::new(SR);
+        fx.configure(&VoiceParams {
+            tune: 1.0,
+            range: 2,
+            ..VoiceParams::default()
+        });
+        let x = voice(|_| 100.0, 1.0);
+        let (l, _) = run(&mut fx, &x, |_| 0.0);
+        assert_eq!(fx.pitch(), 0.0);
+        // Same waveform, `latency` later (give or take whole periods: it's a steady note).
+        let d = trail(&x, &l, 1_000);
+        let want = fx.latency() as usize;
+        assert!((d as i64 - want as i64).abs() % 480 <= 2, "{d} vs {want}");
+        let e = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
+        let ratio = e(&l[20_000..44_000]) / e(&x[20_000..44_000]);
+        assert!((0.8..1.2).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn a_low_harmony_leaves_no_ghost_behind() {
+        // An octave below a low voice needs grains longer than the look-ahead: they used to
+        // wrap around the buffer and come back a third of a second later.
+        for (range, hz) in [(0u8, 95.0), (1, 140.0), (2, 200.0)] {
+            let mut fx = VoiceFx::new(SR);
+            fx.configure(&VoiceParams {
+                harmony: HARMONY_INTERVALS,
+                chord: 0,
+                harmony_level: 1.0,
+                range,
+                ..VoiceParams::default()
+            });
+            let mut x = voice(|_| hz, 0.6);
+            let end = x.len();
+            x.extend(std::iter::repeat_n(0.0, 40_000));
+            let (l, _) = run(&mut fx, &x, |_| 0.0);
+            let loud = l[..end].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let ghost = l[end + 4_800..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(
+                ghost < loud * 0.001,
+                "range {range}: ghost {ghost} vs {loud}"
+            );
+        }
     }
 
     #[test]

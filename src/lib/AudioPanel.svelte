@@ -8,7 +8,7 @@
   let inputs = $state([]);
   let inputInfo = $state(null);
 
-  const SIZES = [64, 128, 256, 512, 1024, 2048];
+  const SIZES = [32, 64, 128, 256, 512, 1024, 2048];
   let devices = $state([]);
   let busy = $state(false);
   let error = $state('');
@@ -113,7 +113,7 @@
   {#if inputInfo}<p class="note mono">Recording from {inputInfo.device} · {inputInfo.channels} channel{inputInfo.channels === 1 ? '' : 's'} (the first two are used)</p>{/if}
   {#if busy}<p class="note">Switching…</p>{/if}
   {#if error}<p class="note err">{error}</p>{/if}
-  <p class="note hint">Smaller buffers feel tighter but need more CPU; raise it if you hear dropouts. Switching keeps playing from where it was.</p>
+  <p class="note hint">Smaller buffers feel tighter but need more CPU; raise it if you hear dropouts. The input uses the same size. To see a live voice's whole delay, turn on Monitor in ☰ → Inputs. Switching keeps playing from where it was.</p>
 </div>
 
 <style>

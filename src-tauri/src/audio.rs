@@ -170,7 +170,7 @@ pub fn start() -> (AudioInfo, mpsc::Sender<Request>) {
             let mut stream: Option<cpal::Stream> = None;
             let input_slot: InputSlot = Arc::new(Mutex::new(None));
             let mut input_stats = Arc::new(InputStats::default());
-            let mut input_stream: Option<(cpal::Stream, InputInfo)> = None;
+            let mut input_stream: Option<OpenInput> = None;
 
             for req in req_rx {
                 match req {
@@ -200,25 +200,14 @@ pub fn start() -> (AudioInfo, mpsc::Sender<Request>) {
                         reply,
                     } => {
                         // No name: keep whatever input is open (REC), else open the default.
-                        if let (Some((_, info)), None) = (&input_stream, &name) {
-                            let _ = reply.send(Ok(info.clone()));
+                        if let (Some(open), None) = (&input_stream, &name) {
+                            let _ = reply.send(Ok(open.info.clone()));
                             continue;
                         }
                         // An empty name means the system default, explicitly.
                         let name = name.filter(|n| !n.is_empty());
-                        // Closing the old stream hands the queue back to the slot.
-                        drop(input_stream.take());
-                        let deadline = Instant::now() + Duration::from_secs(1);
-                        while input_slot.lock().map(|s| s.is_none()).unwrap_or(false)
-                            && Instant::now() < deadline
-                        {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        // Small input buffers like the output's: less to wait for when monitoring.
-                        let buffer = match config.buffer_size {
-                            BufferSize::Fixed(n) => n,
-                            BufferSize::Default => PREFERRED_BUFFER,
-                        };
+                        close_input(&mut input_stream, &input_slot);
+                        let buffer = input_buffer(&config);
                         let result = open_input(
                             &host,
                             name.as_deref(),
@@ -228,8 +217,13 @@ pub fn start() -> (AudioInfo, mpsc::Sender<Request>) {
                             &input_stats,
                         );
                         let _ = reply.send(match result {
-                            Ok((s, info)) => {
-                                input_stream = Some((s, info.clone()));
+                            Ok((stream, info)) => {
+                                input_stream = Some(OpenInput {
+                                    _stream: stream,
+                                    info: info.clone(),
+                                    name,
+                                    buffer,
+                                });
                                 Ok(info)
                             }
                             Err(e) => Err(e),
@@ -279,6 +273,31 @@ pub fn start() -> (AudioInfo, mpsc::Sender<Request>) {
                                     buffer: buffer_label(&config),
                                     ..new_info
                                 };
+                                // The input follows, or a live voice would keep waiting for the
+                                // old, bigger buffer (at launch the input opens first, at the
+                                // default size, and only then is the saved size applied).
+                                let buffer = input_buffer(&config);
+                                if input_stream.as_ref().is_some_and(|i| i.buffer != buffer) {
+                                    let name = close_input(&mut input_stream, &input_slot);
+                                    match open_input(
+                                        &host,
+                                        name.as_deref(),
+                                        sample_rate,
+                                        buffer,
+                                        &input_slot,
+                                        &input_stats,
+                                    ) {
+                                        Ok((stream, info)) => {
+                                            input_stream = Some(OpenInput {
+                                                _stream: stream,
+                                                info,
+                                                name,
+                                                buffer,
+                                            })
+                                        }
+                                        Err(e) => eprintln!("audio input: {e}"),
+                                    }
+                                }
                                 let _ = reply.send(Ok(info.clone()));
                             }
                             Err(e) => {
@@ -299,6 +318,34 @@ pub fn start() -> (AudioInfo, mpsc::Sender<Request>) {
         .recv()
         .unwrap_or_else(|_| AudioInfo::failed("audio thread ended".into()));
     (info, req_tx)
+}
+
+/// The input that is open now, and what it was opened with (to open it again the same way).
+struct OpenInput {
+    _stream: cpal::Stream,
+    info: InputInfo,
+    /// As asked for: `None` is the system default.
+    name: Option<String>,
+    buffer: u32,
+}
+
+/// Small input buffers like the output's: less to wait for when monitoring.
+fn input_buffer(output: &StreamConfig) -> u32 {
+    match output.buffer_size {
+        BufferSize::Fixed(n) => n,
+        BufferSize::Default => PREFERRED_BUFFER,
+    }
+}
+
+/// Close the open input, if any, and wait for its callback to hand the queue back to the slot.
+/// Returns the device name it had been opened with.
+fn close_input(open: &mut Option<OpenInput>, slot: &InputSlot) -> Option<String> {
+    let name = open.take().and_then(|i| i.name);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while slot.lock().map(|s| s.is_none()).unwrap_or(false) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    name
 }
 
 /// Owns the input queue inside the input callback; gives it back when the stream is dropped.

@@ -6,7 +6,7 @@
   import { dbFmt, filterFmt } from './format.js';
   import * as engine from './engine.js';
 
-    let { strips = $bindable(), recSource = $bindable(0), peaks = [0, 0, 0, 0], reduction = [0, 0, 0, 0], channels = $bindable(2), onchange = () => {} } = $props();
+    let { strips = $bindable(), recSource = $bindable(0), peaks = [0, 0, 0, 0], reduction = [0, 0, 0, 0], delay = null, channels = $bindable(2), onchange = () => {} } = $props();
 
   // Vocal chain per strip (gate → filter/EQ → compressor → de-esser), all off by default.
   const CHAIN_OFF = { gate: 0, filter: 0.5, low: 0, mid: 0, high: 0, comp: 0, deess: 0 };
@@ -16,7 +16,7 @@
   let open = $state([false, false, false, false]);
 
   // Voice effects per strip (hard tune, harmonizer, vocoder), all off by default.
-  const FX_OFF = { tune: 0, key: 0, scale: 0, harmony: 0, chord: 2, harmony_level: 0.7, vocoder: 0, carrier: 0 };
+  const FX_OFF = { tune: 0, key: 0, scale: 0, harmony: 0, chord: 2, harmony_level: 0.7, vocoder: 0, carrier: 0, range: 0 };
   const FX_PRESETS = {
     'A Million Voices': { tune: 0.85, harmony: 1, harmony_level: 0.8, vocoder: 0 },
     'Hard tune': { tune: 1, harmony: 0, vocoder: 0 },
@@ -26,6 +26,14 @@
   const KEYS = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
   const SCALES = ['Chromatic', 'Major', 'Minor', 'Major pentatonic', 'Minor pentatonic', 'Dorian'];
   const CHORDS = ['Octave down', 'Third up', 'Third + fifth', 'Fifth + octave', 'Choir (low octave, third, fifth)', 'Octaves'];
+  // How low you sing: following lower notes takes longer to hear them (2.6 periods).
+  const RANGES = [['Low (from 80 Hz)', 33], ['Medium (from 120 Hz)', 22], ['High (from 165 Hz)', 16]];
+  const usesPitch = (s) => (s.tune ?? 0) > 0 || (s.harmony ?? 0) > 0 || ((s.vocoder ?? 0) > 0 && s.carrier === 1);
+  // Microphone to ears, as the drivers report it. `delay`: { input, output, buffer, fx: [4], device } in ms.
+  const total = (i) => delay.input + (delay.fx[i] ?? 0) + delay.output;
+  const parts = (i) => `Input ${delay.input.toFixed(1)} ms + voice effects ${(delay.fx[i] ?? 0).toFixed(1)} ms + output ${delay.output.toFixed(1)} ms`;
+  // What the output adds beyond its buffer: a few ms on wired outputs, 100 or more on Bluetooth.
+  const slowOutput = $derived(!!delay && delay.output - delay.buffer > 40);
   const fxOn = (s) => (s.tune ?? 0) > 0 || (s.harmony ?? 0) > 0 || (s.vocoder ?? 0) > 0;
   let fxOpen = $state([false, false, false, false]);
   function setFx(i, values) {
@@ -134,6 +142,7 @@
   </div>
   {#if error}<p class="note err">{error}</p>{/if}
   {#if silent && !error}<p class="note err">No sound is coming in. If it's the computer's microphone, allow it in {micSettings}, then turn the input off and on.</p>{/if}
+  {#if slowOutput && strips.some((s) => s.on && s.monitor)}<p class="note err">{delay.device || 'This output'} adds {Math.round(delay.output - delay.buffer)} ms by itself, whatever the buffer. Bluetooth does this: use wired headphones or an interface to sing live.</p>{/if}
   {#each strips as s, i}
     {#if s.on}
       <div class="strip">
@@ -143,6 +152,7 @@
             {#each routes as r}<option value={r.key}>{r.label.includes('–') ? `Stereo ${r.label}` : `Mono ${r.label}`}</option>{/each}
           </select>
           <div class="meter" class:clip={peaks[i] >= 1} title="Level"><i style="transform: scaleX({meter(peaks[i] ?? 0)})"></i></div>
+          {#if s.monitor && delay?.input > 0}<span class="mono ms" class:late={total(i) > 25} title={parts(i)}>{total(i).toFixed(0)} ms mic to ears</span>{/if}
         </div>
         <Knob label="Gain" min={0} max={4} def={1} bind:value={strips[i].gain} fmt={db} onchange={() => push(i)} />
         <button class="btn" class:on={s.monitor} onclick={() => { strips[i].monitor = !s.monitor; push(i); }}>Monitor</button>
@@ -214,13 +224,20 @@
               </select>
             </label>
           {/if}
+          {#if usesPitch(s)}
+            <label class="pick">Voice range
+              <select aria-label="Voice range for input {i + 1}" value={s.range ?? 0} onchange={(e) => setFx(i, { range: +e.currentTarget.value })}>
+                {#each RANGES as [name, ms], n}<option value={n}>{name} · {ms} ms</option>{/each}
+              </select>
+            </label>
+          {/if}
           <div class="presets">
             {#each Object.entries(FX_PRESETS) as [name, values]}<button class="btn small" onclick={() => setFx(i, values)}>{name}</button>{/each}
             <button class="btn small" disabled={!fxOn(s)} onclick={() => setFx(i, { tune: 0, harmony: 0, vocoder: 0 })}>All off</button>
           </div>
           <p class="note fxnote">
             {#if s.harmony === 1}Harmonies sing the synth notes being played: a MIDI keyboard, the keys in ☰ → Synth, or <code>synth</code> lines in your code. Turn the synth's Level down to hear only your voice.{:else if s.vocoder > 0 && s.carrier === 0}The vocoder makes the synth talk: play or code some synth notes. It works with the synth's Level down.{:else}Tune snaps your voice to the key's notes: low is a gentle glide, all the way up is the robotic sound.{/if}
-            Tuned and harmony voices come out about 30 ms behind your voice (REC makes up for it on a tuned voice).
+            Tuned and harmony voices come out {RANGES[s.range ?? 0][1]} ms behind your voice (REC makes up for it on a tuned voice). A higher voice range is quicker; notes below it come out untuned.
           </p>
         </div>
       {/if}
@@ -256,6 +273,8 @@
   .gr-m i { background: var(--acc); }
   .presets { display: grid; gap: 6px; }
   .err { color: var(--acc); }
+  .ms { font-size: 11px; }
+  .ms.late { color: var(--acc); }
   .pick { display: grid; gap: 4px; font-size: 12px; }
   .pair { display: flex; gap: 6px; }
   .presets { grid-auto-flow: column; grid-template-rows: repeat(3, auto); }

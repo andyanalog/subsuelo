@@ -144,6 +144,11 @@ struct StatusPayload {
     position: f32,
     /// Output latency reported by the audio driver.
     latency_ms: f32,
+    /// From the microphone to the engine: the input driver's latency plus the wait in our queue
+    /// (0 until an input has opened).
+    input_ms: f32,
+    /// What each input strip's voice effects add (a tuned voice comes out later).
+    fx_ms: [f32; 4],
     /// Tempo the engine is running at (set from the UI, MIDI clock or Link).
     bpm: f32,
     /// Heaviest audio block since the last status (0..1+ of the time available).
@@ -573,6 +578,18 @@ fn start_capture(
         phase,
         message: None,
     })
+}
+
+/// From the microphone to the engine (ms): the driver's latency, plus the queue. 0 = no input yet.
+fn input_ms(state: &AppState, wait: u32) -> f32 {
+    let ns = state
+        .input_stats
+        .latency_nanos
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if ns == 0 {
+        return 0.0;
+    }
+    ns as f32 / 1e6 + wait as f32 * 1e3 / state.sample_rate
 }
 
 fn input_latency_frames(state: &AppState) -> u64 {
@@ -1444,6 +1461,8 @@ struct StripConfig {
     vocoder: f32,
     #[serde(default)]
     carrier: u8,
+    #[serde(default)]
+    range: u8,
 }
 
 fn unity() -> f32 {
@@ -1477,6 +1496,9 @@ fn strip_voice(c: &StripConfig) -> subsuelo_engine::voicefx::VoiceParams {
         harmony_level: fin(c.harmony_level, 0.7).clamp(0.0, 1.0),
         vocoder: fin(c.vocoder, 0.0).clamp(0.0, 1.0),
         carrier: c.carrier.min(1),
+        range: c
+            .range
+            .min(subsuelo_engine::voicefx::RANGES.len() as u8 - 1),
     }
 }
 
@@ -1529,7 +1551,7 @@ async fn set_input_strip(
     };
     // A tuned voice comes out later than it went in: REC from this strip makes up for it.
     let fx_latency = if c.on && engine_strip.voice.tune > 0.0 {
-        subsuelo_engine::voicefx::latency_frames(state.sample_rate)
+        subsuelo_engine::voicefx::latency_frames(state.sample_rate, engine_strip.voice.range)
     } else {
         0
     };
@@ -2181,6 +2203,7 @@ fn main() {
                         let _ = app_handle.emit("engine:hits", hits);
                     }
                     let a = status.active_pads();
+                    let st = status_app.state::<AppState>();
                     let payload = StatusPayload {
                         active: [a as u32, (a >> 32) as u32],
                         peak: status.take_peak(),
@@ -2190,6 +2213,12 @@ fn main() {
                         playing: status.playing(),
                         position: status.position(),
                         latency_ms: status.timing().latency_nanos as f32 / 1e6,
+                        input_ms: input_ms(&st, status.input_wait()),
+                        fx_ms: std::array::from_fn(|i| {
+                            let f =
+                                st.strip_fx_latency[i].load(std::sync::atomic::Ordering::Relaxed);
+                            f as f32 * 1e3 / st.sample_rate
+                        }),
                         bpm: status.bpm(),
                         load_max: status.take_load_max(),
                         input_peaks: status.take_input_peaks(),
@@ -2197,7 +2226,6 @@ fn main() {
                         link: status_link.info(),
                     };
                     let _ = app_handle.emit("engine:status", payload);
-                    let st = status_app.state::<AppState>();
                     if st.visuals.load(std::sync::atomic::Ordering::Relaxed) {
                         if let Some((l, r)) = scope_frames(&st.master_ring) {
                             let sc = analyzer.analyse(&l, &r);
@@ -2960,6 +2988,7 @@ mod tests {
             key: 14,
             scale: 99,
             harmony: 9,
+            range: 9,
             chord: 99,
             harmony_level: f32::NAN,
             vocoder: -1.0,
@@ -2979,6 +3008,7 @@ mod tests {
             (1.0, 2, 0, 0.7, 0.0, 1)
         );
         assert_eq!(v.scale as usize, subsuelo_engine::voicefx::SCALES.len() - 1);
+        assert_eq!(v.range as usize, subsuelo_engine::voicefx::RANGES.len() - 1);
         assert_eq!(v.chord as usize, subsuelo_engine::voicefx::CHORDS.len() - 1);
     }
 

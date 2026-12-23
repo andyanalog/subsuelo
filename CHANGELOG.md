@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 (December 2026)
+**New**
+- **Voice range** in a strip's Effects: how low you sing. Tuned and harmony voices come out 33 ms behind your voice with Low (as before), 22 ms with Medium and 16 ms with High. Notes below the range come out untuned.
+- Monitored inputs show their whole delay, microphone to ears (hover for input, voice effects and output), with a warning when the output itself is slow, as Bluetooth headphones are.
+- A 32-frame buffer, on devices that accept it.
+
+**Fixed**
+- The input kept the buffer size it opened with: with a separate microphone and output (a MacBook's own, for example), choosing 64 or 128 only changed the output, and at launch the input always opened at 256. It now follows the output's.
+- An octave-down harmony on a low voice left a very faint copy of itself a third of a second later.
+
 ## 0.6.0 (December 2026)
 **New**
 - **Windows**: a Windows 10/11 installer in every release (`Subsuelo-Setup.exe`), built and tested on Windows on every push. The app shows Windows' shortcuts (Ctrl) and settings, and the MIDI panel explains how to reach Ableton with loopMIDI (Windows can't create Subsuelo's own MIDI port). Audio goes through WASAPI; ASIO and signing come later.

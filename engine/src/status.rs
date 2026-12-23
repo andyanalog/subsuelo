@@ -13,6 +13,7 @@ pub struct EngineStatus {
     load_max: AtomicU32,
     input_peaks: [AtomicU32; 4],
     input_reduction: [AtomicU32; 4],
+    input_wait: AtomicU32,
     xruns: AtomicU32,
     playing: AtomicU32,
     position: AtomicU32,
@@ -175,6 +176,16 @@ impl EngineStatus {
                 return t;
             }
         }
+    }
+
+    /// Frames the live input waits in the queue beyond the block being played (smallest over
+    /// the last quarter second): the part of the monitoring delay that isn't the drivers'.
+    pub fn input_wait(&self) -> u32 {
+        self.input_wait.load(Relaxed)
+    }
+
+    pub(crate) fn set_input_wait(&self, frames: u32) {
+        self.input_wait.store(frames, Relaxed);
     }
 
     pub fn add_xrun(&self) {
